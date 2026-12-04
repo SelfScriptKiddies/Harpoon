@@ -283,10 +283,8 @@ impl CertAuthority {
         Ok(config)
     }
 
-    /// Client-facing leaf for MITM. Subject and SANs mirror the upstream
-    /// leaf, so a client that does not validate the chain sees the names it
-    /// expects; a client that trusts the original certificate fails on the
-    /// different issuer.
+    /// Client-facing leaf for MITM: the upstream subject and SANs, signed
+    /// by the proxy CA, so a non-validating client keeps working.
     pub fn get_or_create_mitm_server_config(
         &self,
         server_name: &str,
