@@ -56,6 +56,8 @@ pub async fn run_tcp_pipeline(
     let tls_terminate = params.tls_terminate;
     #[cfg(feature = "tls")]
     let tls_initiate = params.tls_initiate;
+    #[cfg(feature = "tls")]
+    let tls_trust_upstream = params.tls_trust_upstream;
 
     loop {
         tokio::select! {
@@ -109,9 +111,9 @@ pub async fn run_tcp_pipeline(
                                     };
                                     crate::tls::mitm::handle_tls_connection(
                                         client_stream, client_addr, target_addr,
-                                        &mode, ca, &filters, &stats,
+                                        &mode, ca, tls_trust_upstream, &filters, &stats,
                                         &event_tx, &export_tx, &conn_cancel,
-                                        buffer_size, &name,
+                                        buffer_size, &name, &capture,
                                     ).await
                                 } else {
                                     Err(HarpoonError::Config("TLS mode requires CA certificate".into()))
@@ -184,6 +186,8 @@ pub async fn run_tcp_rule(
         tls_terminate: rule.tls.as_ref().map(|t| !matches!(t.mode, crate::types::rule::TlsMode::Passthrough)).unwrap_or(false),
         #[cfg(feature = "tls")]
         tls_initiate: rule.tls.as_ref().map(|t| matches!(t.mode, crate::types::rule::TlsMode::Mitm)).unwrap_or(false),
+        #[cfg(feature = "tls")]
+        tls_trust_upstream: rule.tls.as_ref().map(|t| t.upstream_trust == crate::types::rule::UpstreamTrust::AnyCertificate).unwrap_or(false),
     };
     run_tcp_pipeline(params, stats, event_tx, export_tx, cancel).await
 }

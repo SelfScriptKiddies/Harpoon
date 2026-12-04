@@ -38,6 +38,9 @@ pub struct TcpParams {
     pub tls_terminate: bool,
     #[cfg(feature = "tls")]
     pub tls_initiate: bool,
+    /// MITM accepts the upstream certificate without validating its chain.
+    #[cfg(feature = "tls")]
+    pub tls_trust_upstream: bool,
 }
 
 /// Parameters for a UDP pipeline executor.
@@ -130,6 +133,7 @@ fn spawn_fast_forward(
                 #[cfg(feature = "tls")] ca: None,
                 #[cfg(feature = "tls")] tls_terminate: false,
                 #[cfg(feature = "tls")] tls_initiate: false,
+                #[cfg(feature = "tls")] tls_trust_upstream: false,
             };
             tokio::spawn(super::tcp::run_tcp_pipeline(
                 params, stats, event_tx, None, cancel,
@@ -211,6 +215,12 @@ fn spawn_linear(
                 tls_terminate: plan.tls_terminate.is_some(),
                 #[cfg(feature = "tls")]
                 tls_initiate: plan.tls_initiate.is_some(),
+                #[cfg(feature = "tls")]
+                tls_trust_upstream: plan
+                    .tls_initiate
+                    .as_ref()
+                    .map(|c| !c.verify_certs)
+                    .unwrap_or(false),
             };
             tokio::spawn(super::tcp::run_tcp_pipeline(
                 params, stats, event_tx, export_tx, cancel,
