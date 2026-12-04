@@ -7,6 +7,7 @@
 //! - Records headers + body prefix to capture
 //! - Forwards trailers (critical for gRPC: grpc-status, grpc-message)
 
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use bytes::Bytes;
 use h2::server;
 use h2::client;
 use http::Request;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -81,6 +83,37 @@ pub async fn peek_is_h2(stream: &TcpStream) -> bool {
     }
 }
 
+/// The h2 client refuses a request without scheme and authority: fill them
+/// in from the Host header or the target, as an origin server would read it.
+fn complete_request_uri(
+    head: &mut http::request::Parts,
+    target_addr: std::net::SocketAddr,
+    scheme: &'static str,
+) {
+    if head.uri.scheme().is_some() {
+        return;
+    }
+    let authority = head
+        .headers
+        .get(http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| target_addr.to_string());
+    let path = head
+        .uri
+        .path_and_query()
+        .map(|pq| pq.to_string())
+        .unwrap_or_else(|| "/".to_string());
+    if let Ok(uri) = http::Uri::builder()
+        .scheme(scheme)
+        .authority(authority)
+        .path_and_query(path)
+        .build()
+    {
+        head.uri = uri;
+    }
+}
+
 /// Proxy an HTTP/2 connection: accept from client, connect to upstream.
 /// Handles each stream independently, applies filters, records to capture.
 #[allow(clippy::too_many_arguments)]
@@ -91,13 +124,49 @@ pub async fn http2_proxy(
     filters: &FilterView,
     stats: &RuleStats,
     event_tx: &broadcast::Sender<Event>,
-    _export_tx: &Option<mpsc::Sender<Event>>,
+    export_tx: &Option<mpsc::Sender<Event>>,
     cancel: &CancellationToken,
     rule_name: &str,
     capture: &Arc<CaptureManager>,
 ) -> Result<(), HarpoonError> {
     let _ = client_stream.set_nodelay(true);
+    http2_proxy_with(
+        client_stream, client_addr, target_addr,
+        filters, stats, event_tx, export_tx, cancel,
+        rule_name, capture,
+        |addr| async move {
+            let upstream = TcpStream::connect(addr).await?;
+            let _ = upstream.set_nodelay(true);
+            Ok::<_, std::io::Error>(upstream)
+        },
+        "http",
+    )
+    .await
+}
 
+/// Proxy HTTP/2 over two byte streams. `connect` yields the upstream leg
+/// (TCP or the TLS leg of a MITM); `scheme` completes requests without one.
+#[allow(clippy::too_many_arguments)]
+pub async fn http2_proxy_with<C, U, F, Fut>(
+    client_stream: C,
+    client_addr: std::net::SocketAddr,
+    target_addr: std::net::SocketAddr,
+    filters: &FilterView,
+    stats: &RuleStats,
+    event_tx: &broadcast::Sender<Event>,
+    _export_tx: &Option<mpsc::Sender<Event>>,
+    cancel: &CancellationToken,
+    rule_name: &str,
+    capture: &Arc<CaptureManager>,
+    connect: F,
+    scheme: &'static str,
+) -> Result<(), HarpoonError>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(std::net::SocketAddr) -> Fut,
+    Fut: Future<Output = Result<U, std::io::Error>>,
+{
     // Server handshake: in h2 0.4, `server::handshake()` flushes our server
     // SETTINGS before returning (its state machine runs Flushing → ReadingPreface),
     // so by the time this returns the client already has our SETTINGS — verified
@@ -155,10 +224,9 @@ pub async fn http2_proxy(
     // waiting for it while we connect. The accept task meanwhile keeps driving
     // the server Connection in the background.
     tracing::debug!(rule = rule_name, target = %target_addr, "connecting to upstream");
-    let upstream = TcpStream::connect(target_addr)
+    let upstream = connect(target_addr)
         .await
         .map_err(|e| HarpoonError::UpstreamConnect { addr: target_addr, source: e })?;
-    let _ = upstream.set_nodelay(true);
 
     tracing::debug!(rule = rule_name, "upstream H2 handshake starting");
     let (h2_client, h2_conn) = client::handshake(upstream)
@@ -187,7 +255,7 @@ pub async fn http2_proxy(
     // we stream bodies below.
     while let Some((request, mut respond)) = stream_rx.recv().await {
 
-        let (head, mut body) = request.into_parts();
+        let (mut head, mut body) = request.into_parts();
 
         // Serialize request headers as HTTP/1.1-like text for filtering and capture
         let method = head.method.to_string();
@@ -242,6 +310,7 @@ pub async fn http2_proxy(
             .map_err(|e| HarpoonError::Config(format!("HTTP/2 upstream not ready: {e}")))?;
 
         // Forward request headers to upstream — body streamed below
+        complete_request_uri(&mut head, target_addr, scheme);
         let upstream_request = Request::from_parts(head, ());
         let (resp_future, mut upstream_send) = match h2_client.send_request(upstream_request, false) {
             Ok(pair) => pair,

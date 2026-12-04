@@ -29,11 +29,23 @@ pub enum TlsMode {
     Mitm,
 }
 
+/// How MITM mode validates the certificate the upstream service presents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpstreamTrust {
+    /// The chain must end in the bundled webPKI roots.
+    #[default]
+    SystemRoots,
+    /// Any upstream certificate is accepted: for a service on this host with
+    /// a self-signed certificate, unreachable through the proxy otherwise.
+    AnyCertificate,
+}
+
 #[derive(Debug, Clone)]
 pub struct TlsConfig {
     pub mode: TlsMode,
     pub ca_cert_path: PathBuf,
     pub ca_key_path: PathBuf,
+    pub upstream_trust: UpstreamTrust,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
