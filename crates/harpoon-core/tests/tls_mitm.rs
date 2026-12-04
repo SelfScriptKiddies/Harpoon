@@ -126,6 +126,12 @@ fn proxy_ca() -> std::path::PathBuf {
     dir
 }
 
+/// The engine builds its server config through the process default provider.
+fn install_crypto_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// A client with certificate verification switched off.
 #[derive(Debug)]
 struct NoVerification;
@@ -239,7 +245,7 @@ fn packets(capture: &CaptureManager, direction: PacketDirection) -> Vec<Vec<u8>>
 
 #[tokio::test]
 async fn mitm_accepts_a_self_signed_upstream_and_records_the_decrypted_traffic() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_crypto_provider();
     let identity = self_signed_identity();
     let upstream = spawn_https_server(clone_identity(&identity)).await;
     let ca_dir = proxy_ca();
@@ -264,19 +270,12 @@ async fn mitm_accepts_a_self_signed_upstream_and_records_the_decrypted_traffic()
     tls.write_all(format!("GET /flag?id=7 HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
         .await
         .unwrap();
+    // The service answers and closes: the client must see the body and EOF.
     let mut response = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !response.ends_with(b"PONG") {
-        let n = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut chunk))
-            .await
-            .expect("no HTTPS response through the proxy")
-            .expect("read error");
-        assert!(
-            n > 0,
-            "connection closed before the response body: {response:?}"
-        );
-        response.extend_from_slice(&chunk[..n]);
-    }
+    tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut response))
+        .await
+        .expect("no EOF after the response: the service close was not forwarded")
+        .expect("read error");
     assert!(
         response.starts_with(b"HTTP/1.1 200 OK"),
         "{:?}",
@@ -342,7 +341,7 @@ async fn mitm_accepts_a_self_signed_upstream_and_records_the_decrypted_traffic()
 /// With webpki roots the self-signed upstream is refused: the default stays strict.
 #[tokio::test]
 async fn mitm_still_rejects_a_self_signed_upstream_without_opt_in() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_crypto_provider();
     let upstream = spawn_https_server(self_signed_identity()).await;
     let ca_dir = proxy_ca();
     let proxy = free_port().await;
@@ -391,7 +390,7 @@ async fn mitm_proxies_http2_over_tls_and_records_headers() {
         .with_env_filter("harpoon_core=debug")
         .with_test_writer()
         .try_init();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_crypto_provider();
     let identity = self_signed_identity();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream = listener.local_addr().unwrap();

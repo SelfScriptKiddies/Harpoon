@@ -64,15 +64,21 @@ pub async fn handle_tls_connection(
             let server_config = ca.get_or_create_server_config(&server_name)?;
             let acceptor = TlsAcceptor::from(server_config);
 
-            let tls_client = acceptor.accept(client_stream).await.map_err(|e| {
-                HarpoonError::Config(format!("TLS accept failed: {e}"))
-            })?;
+            let tls_client = acceptor
+                .accept(client_stream)
+                .await
+                .map_err(|e| HarpoonError::Config(format!("TLS accept failed: {e}")))?;
 
             tracing::debug!(rule = rule_name, sni = %server_name, "TLS terminated");
-            emit_event(event_tx, export_tx, EventKind::TcpConnectionOpened {
-                rule: rule_name.into(),
-                client: client_addr,
-            }).await;
+            emit_event(
+                event_tx,
+                export_tx,
+                EventKind::TcpConnectionOpened {
+                    rule: rule_name.into(),
+                    client: client_addr,
+                },
+            )
+            .await;
 
             // Connect to upstream in plaintext
             let upstream = tokio::net::TcpStream::connect(target_addr)
@@ -83,8 +89,18 @@ pub async fn handle_tls_connection(
                 })?;
 
             proxy_bidirectional(
-                tls_client, upstream, filters, stats, event_tx, export_tx,
-                cancel, buffer_size, rule_name, client_addr, target_addr, capture,
+                tls_client,
+                upstream,
+                filters,
+                stats,
+                event_tx,
+                export_tx,
+                cancel,
+                buffer_size,
+                rule_name,
+                client_addr,
+                target_addr,
+                capture,
             )
             .await
         }
@@ -109,12 +125,14 @@ pub async fn handle_tls_connection(
             let client_config = upstream_client_config(trust_upstream)?;
             let connector = TlsConnector::from(Arc::new(client_config));
 
-            let dns_name = ServerName::try_from(server_name.clone())
-                .map_err(|e| HarpoonError::Config(format!("invalid server name '{server_name}': {e}")))?;
-
-            let tls_upstream = connector.connect(dns_name, upstream_tcp).await.map_err(|e| {
-                HarpoonError::Config(format!("TLS upstream connect failed: {e}"))
+            let dns_name = ServerName::try_from(server_name.clone()).map_err(|e| {
+                HarpoonError::Config(format!("invalid server name '{server_name}': {e}"))
             })?;
+
+            let tls_upstream = connector
+                .connect(dns_name, upstream_tcp)
+                .await
+                .map_err(|e| HarpoonError::Config(format!("TLS upstream connect failed: {e}")))?;
 
             let (_, upstream_state) = tls_upstream.get_ref();
             let upstream_leaf = upstream_state
@@ -145,28 +163,50 @@ pub async fn handle_tls_connection(
             }
 
             let acceptor = TlsAcceptor::from(leaf.config);
-            let tls_client = acceptor.accept(client_stream).await.map_err(|e| {
-                HarpoonError::Config(format!("TLS accept failed: {e}"))
-            })?;
+            let tls_client = acceptor
+                .accept(client_stream)
+                .await
+                .map_err(|e| HarpoonError::Config(format!("TLS accept failed: {e}")))?;
 
             tracing::debug!(rule = rule_name, sni = %server_name, "TLS MITM: client side terminated");
 
             #[cfg(feature = "http2")]
             if alpn.as_deref() == Some(b"h2") {
-                tracing::debug!(rule = rule_name, "HTTP/2 over TLS, switching to HTTP/2 executor");
+                tracing::debug!(
+                    rule = rule_name,
+                    "HTTP/2 over TLS, switching to HTTP/2 executor"
+                );
                 let upstream = tls_upstream;
                 return crate::engine::http2::http2_proxy_with(
-                    tls_client, client_addr, target_addr,
-                    filters, stats, event_tx, export_tx, cancel,
-                    rule_name, capture,
+                    tls_client,
+                    client_addr,
+                    target_addr,
+                    filters,
+                    stats,
+                    event_tx,
+                    export_tx,
+                    cancel,
+                    rule_name,
+                    capture,
                     move |_| std::future::ready(Ok(upstream)),
                     "https",
-                ).await;
+                )
+                .await;
             }
 
             proxy_bidirectional(
-                tls_client, tls_upstream, filters, stats, event_tx, export_tx,
-                cancel, buffer_size, rule_name, client_addr, target_addr, capture,
+                tls_client,
+                tls_upstream,
+                filters,
+                stats,
+                event_tx,
+                export_tx,
+                cancel,
+                buffer_size,
+                rule_name,
+                client_addr,
+                target_addr,
+                capture,
             )
             .await
         }
@@ -209,7 +249,11 @@ static ACCEPT_ANY: OnceLock<Result<Arc<AcceptAnyServerCert>, String>> = OnceLock
 
 fn accept_any_verifier() -> Result<Arc<AcceptAnyServerCert>, HarpoonError> {
     ACCEPT_ANY
-        .get_or_init(|| AcceptAnyServerCert::new().map(Arc::new).map_err(|e| e.to_string()))
+        .get_or_init(|| {
+            AcceptAnyServerCert::new()
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        })
         .clone()
         .map_err(HarpoonError::Config)
 }
@@ -293,75 +337,88 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; buffer_size];
-    loop {
-        tokio::select! {
-            result = tokio::time::timeout(IDLE_TIMEOUT, reader.read(&mut buf)) => {
-                let result = match result {
-                    Ok(r) => r,
-                    Err(_) => break,
-                };
-                let n = result?;
-                if n == 0 {
-                    break;
-                }
-                let data = &buf[..n];
-
-                // Snapshot the current set per chunk: a hot-swapped
-                // SharedFilterSet applies from this chunk on.
-                let current = filters.current();
-                let (action, filter_idx) = apply_filters(&current, data, &filter_direction);
-                if let Some(idx) = filter_idx {
-                    stats.filter_matches.fetch_add(1, Ordering::Relaxed);
-                    let kind = if action == FilterAction::Drop
-                        || action == FilterAction::DropConnection
-                    {
-                        EventKind::FilterDrop { rule: rule_name.to_string(), filter_index: idx }
-                    } else {
-                        EventKind::FilterMatch { rule: rule_name.to_string(), filter_index: idx }
+    // The peer must learn that this direction ended, on EOF and on error
+    // alike: a service that closes after its answer leaves the client waiting.
+    let copied = async {
+        let mut buf = vec![0u8; buffer_size];
+        loop {
+            tokio::select! {
+                result = tokio::time::timeout(IDLE_TIMEOUT, reader.read(&mut buf)) => {
+                    let result = match result {
+                        Ok(r) => r,
+                        Err(_) => break,
                     };
-                    emit_event(event_tx, export_tx, kind).await;
-                }
-                let filter_name = filter_idx.map(|i| format!("filter#{i}"));
-
-                match action {
-                    FilterAction::Drop => {
-                        stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
-                        capture.record_with_filter(
-                            rule_name, direction, src, dst, data, filter_name, true,
-                        );
-                        continue;
-                    }
-                    FilterAction::DropConnection => {
-                        stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
-                        capture.record_with_filter(
-                            rule_name, direction, src, dst, data, filter_name, true,
-                        );
+                    let n = result?;
+                    if n == 0 {
                         break;
                     }
-                    FilterAction::TapOnly => continue,
-                    FilterAction::Pass => {}
-                }
+                    let data = &buf[..n];
 
-                writer.write_all(data).await?;
-                match direction {
-                    PacketDirection::ClientToServer => {
-                        stats.bytes_client_to_server.fetch_add(n as u64, Ordering::Relaxed);
-                        stats.packets_client_to_server.fetch_add(1, Ordering::Relaxed);
+                    // Snapshot the current set per chunk: a hot-swapped
+                    // SharedFilterSet applies from this chunk on.
+                    let current = filters.current();
+                    let (action, filter_idx) = apply_filters(&current, data, &filter_direction);
+                    if let Some(idx) = filter_idx {
+                        stats.filter_matches.fetch_add(1, Ordering::Relaxed);
+                        let kind = if action == FilterAction::Drop
+                            || action == FilterAction::DropConnection
+                        {
+                            EventKind::FilterDrop {
+                                rule: rule_name.to_string(),
+                                filter_index: idx,
+                            }
+                        } else {
+                            EventKind::FilterMatch {
+                                rule: rule_name.to_string(),
+                                filter_index: idx,
+                            }
+                        };
+                        emit_event(event_tx, export_tx, kind).await;
                     }
-                    PacketDirection::ServerToClient => {
-                        stats.bytes_server_to_client.fetch_add(n as u64, Ordering::Relaxed);
-                        stats.packets_server_to_client.fetch_add(1, Ordering::Relaxed);
+                    let filter_name = filter_idx.map(|i| format!("filter#{i}"));
+
+                    match action {
+                        FilterAction::Drop => {
+                            stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                            capture.record_with_filter(
+                                rule_name, direction, src, dst, data, filter_name, true,
+                            );
+                            continue;
+                        }
+                        FilterAction::DropConnection => {
+                            stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                            capture.record_with_filter(
+                                rule_name, direction, src, dst, data, filter_name, true,
+                            );
+                            break;
+                        }
+                        FilterAction::TapOnly => continue,
+                        FilterAction::Pass => {}
                     }
+
+                    writer.write_all(data).await?;
+                    match direction {
+                        PacketDirection::ClientToServer => {
+                            stats.bytes_client_to_server.fetch_add(n as u64, Ordering::Relaxed);
+                            stats.packets_client_to_server.fetch_add(1, Ordering::Relaxed);
+                        }
+                        PacketDirection::ServerToClient => {
+                            stats.bytes_server_to_client.fetch_add(n as u64, Ordering::Relaxed);
+                            stats.packets_server_to_client.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    capture.record_with_filter(
+                        rule_name, direction, src, dst, data, filter_name, false,
+                    );
                 }
-                capture.record_with_filter(
-                    rule_name, direction, src, dst, data, filter_name, false,
-                );
+                _ = cancel.cancelled() => break,
             }
-            _ = cancel.cancelled() => break,
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+    let _ = writer.shutdown().await;
+    copied
 }
 
 async fn proxy_bidirectional<C, U>(
@@ -386,16 +443,36 @@ where
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
 
     let c2s = pump(
-        &mut client_read, &mut upstream_write,
-        PacketDirection::ClientToServer, Direction::ClientToServer,
-        client_addr, target_addr,
-        filters, stats, event_tx, export_tx, cancel, buffer_size, rule_name, capture,
+        &mut client_read,
+        &mut upstream_write,
+        PacketDirection::ClientToServer,
+        Direction::ClientToServer,
+        client_addr,
+        target_addr,
+        filters,
+        stats,
+        event_tx,
+        export_tx,
+        cancel,
+        buffer_size,
+        rule_name,
+        capture,
     );
     let s2c = pump(
-        &mut upstream_read, &mut client_write,
-        PacketDirection::ServerToClient, Direction::ServerToClient,
-        target_addr, client_addr,
-        filters, stats, event_tx, export_tx, cancel, buffer_size, rule_name, capture,
+        &mut upstream_read,
+        &mut client_write,
+        PacketDirection::ServerToClient,
+        Direction::ServerToClient,
+        target_addr,
+        client_addr,
+        filters,
+        stats,
+        event_tx,
+        export_tx,
+        cancel,
+        buffer_size,
+        rule_name,
+        capture,
     );
 
     let (r1, r2) = tokio::join!(c2s, s2c);
@@ -474,8 +551,7 @@ async fn peek_sni(stream: &tokio::net::TcpStream) -> Option<String> {
                 return None;
             }
             let _name_type = handshake[pos];
-            let name_len =
-                u16::from_be_bytes([handshake[pos + 1], handshake[pos + 2]]) as usize;
+            let name_len = u16::from_be_bytes([handshake[pos + 1], handshake[pos + 2]]) as usize;
             pos += 3;
             if pos + name_len > ext_end {
                 return None;
