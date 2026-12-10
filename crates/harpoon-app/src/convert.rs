@@ -8,7 +8,8 @@ use harpoon_core::types::endpoint::{Endpoint, Protocol};
 use harpoon_core::types::filter::{Direction, Filter, FilterAction, FilterKind};
 use harpoon_core::types::pipeline as pipe;
 use harpoon_core::types::rule::{
-    DuplicateTarget, ExporterConfig, ExporterKind, Rule, TlsConfig, TlsMode, UdpSourceMode,
+    DuplicateTarget, ExporterConfig, ExporterKind, Rule, TlsConfig, TlsMode, UpstreamTrust,
+    UdpSourceMode,
 };
 
 use crate::config::schema::{AppConfig, AppPipeline, AppRule};
@@ -283,6 +284,11 @@ fn convert_rule(r: AppRule) -> Result<Rule> {
                 mode,
                 ca_cert_path: validate_path_no_traversal(&tls_cfg.ca_cert, &format!("tls ca_cert in rule '{}'", r.name))?,
                 ca_key_path: validate_path_no_traversal(&tls_cfg.ca_key, &format!("tls ca_key in rule '{}'", r.name))?,
+                upstream_trust: if tls_cfg.trust_upstream_cert.unwrap_or(false) {
+                    UpstreamTrust::AnyCertificate
+                } else {
+                    UpstreamTrust::SystemRoots
+                },
             })
         }
         None => None,

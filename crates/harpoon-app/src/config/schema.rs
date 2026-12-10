@@ -106,6 +106,9 @@ pub struct AppTls {
     pub mode: String,
     pub ca_cert: String,
     pub ca_key: String,
+    /// Accept the upstream certificate without validating its chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_upstream_cert: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

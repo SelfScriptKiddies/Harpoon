@@ -1,6 +1,6 @@
 use crate::types::endpoint::Protocol;
 use crate::types::pipeline::*;
-use crate::types::rule::{Rule, TlsMode};
+use crate::types::rule::{Rule, TlsMode, UpstreamTrust};
 
 /// Convert a legacy Rule into a Pipeline.
 /// The resulting pipeline will compile to FastForward (Tier 0) or Linear (Tier 1).
@@ -100,7 +100,7 @@ fn rule_to_pipeline_inner(rule: &Rule, force_filter_stage: bool) -> Pipeline {
                 id: tls_init_id,
                 label: "TLS initiate".into(),
                 kind: NodeKind::TlsInitiate(TlsInitiateConfig {
-                    verify_certs: true,
+                    verify_certs: tls.upstream_trust != UpstreamTrust::AnyCertificate,
                 }),
             });
             edges.push(Edge {
@@ -295,6 +295,7 @@ mod tests {
             mode: TlsMode::Mitm,
             ca_cert_path: "/tmp/ca.pem".into(),
             ca_key_path: "/tmp/ca-key.pem".into(),
+            upstream_trust: crate::types::rule::UpstreamTrust::SystemRoots,
         });
 
         let pipeline = rule_to_pipeline(&rule);
