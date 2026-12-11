@@ -126,6 +126,21 @@ impl CaptureManager {
         }
     }
 
+    /// Payload limit of the active session of a rule: the largest payload a
+    /// record keeps. None when the rule has no session or it timed out.
+    pub fn record_limit(&self, rule_name: &str) -> Option<usize> {
+        match self.captures.get(rule_name) {
+            Some(rc) => {
+                if Instant::now().duration_since(rc.session.started_at) < rc.session.timeout {
+                    Some(rc.session.max_payload_size)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
     /// Check if capture is active for a rule.
     pub fn is_active(&self, rule_name: &str) -> bool {
         match self.captures.get(rule_name) {
@@ -254,6 +269,18 @@ pub struct CaptureSessionInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_limit_follows_the_session_lifetime() {
+        let capture = CaptureManager::new();
+        assert_eq!(capture.record_limit("rule"), None);
+
+        capture.start("rule".into(), 100, 65535, 60).unwrap();
+        assert_eq!(capture.record_limit("rule"), Some(65535));
+
+        capture.stop("rule").unwrap();
+        assert_eq!(capture.record_limit("rule"), None);
+    }
 
     #[test]
     fn record_limit_of_an_expired_session_is_none() {

@@ -1287,3 +1287,1404 @@ async fn test_shared_filter_set_hot_swap_udp() {
     handle.stop();
     handle.shutdown().await;
 }
+
+// -- Concurrent HTTP/2 executor --
+
+#[cfg(feature = "http2")]
+async fn start_h2_proxy(
+    name: &str,
+    upstream: SocketAddr,
+    filters: Vec<Filter>,
+    capture: Option<std::sync::Arc<harpoon_core::capture::CaptureManager>>,
+) -> (SocketAddr, harpoon_core::EngineHandle) {
+    let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = tmp.local_addr().unwrap();
+    drop(tmp);
+
+    let config = CoreConfig {
+        rules: vec![Rule {
+            name: name.into(),
+            listen: Endpoint::tcp(proxy_addr),
+            target: Endpoint::tcp(upstream),
+            filters,
+            duplicate: None,
+            exporter: None,
+            tls: None,
+            udp_source_mode: harpoon_core::types::rule::UdpSourceMode::Proxy,
+            http2: true,
+            idle_timeout_secs: 30,
+        }],
+        ..CoreConfig::default()
+    };
+
+    let handle = match capture {
+        Some(capture) => {
+            harpoon_core::engine::run_with_capture(config, capture).await.unwrap()
+        }
+        None => harpoon_core::run(config).await.unwrap(),
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    (proxy_addr, handle)
+}
+
+#[cfg(feature = "http2")]
+async fn connect_h2(proxy_addr: SocketAddr) -> h2::client::SendRequest<Bytes> {
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let (client, conn) = tokio::time::timeout(
+        Duration::from_secs(5),
+        h2::client::handshake(tcp),
+    )
+    .await
+    .expect("H2 client handshake timed out")
+    .expect("H2 client handshake failed");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    client.ready().await.unwrap()
+}
+
+#[cfg(feature = "http2")]
+async fn collect_h2_body(mut body: h2::RecvStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+        out.extend_from_slice(&chunk);
+    }
+    out
+}
+
+#[cfg(feature = "http2")]
+fn captured(capture: &harpoon_core::capture::CaptureManager, direction: harpoon_core::capture::PacketDirection) -> Vec<u8> {
+    let mut out = Vec::new();
+    for packet in capture.get_packets("h2-capture", 0, 1000) {
+        if packet.direction == direction {
+            out.extend_from_slice(&packet.payload);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_streams_run_in_parallel() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let path = req.uri().path().to_string();
+                if path == "/slow" {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from(path), true);
+            });
+        }
+    });
+
+    let (proxy_addr, handle) = start_h2_proxy("h2-parallel", upstream_addr, vec![], None).await;
+    let mut client = connect_h2(proxy_addr).await;
+
+    let slow = http::Request::builder()
+        .method("GET")
+        .uri("http://localhost/slow")
+        .body(())
+        .unwrap();
+    let (slow_future, _slow_send) = client.send_request(slow, true).unwrap();
+
+    let fast = http::Request::builder()
+        .method("GET")
+        .uri("http://localhost/fast")
+        .body(())
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (fast_future, _fast_send) = client.send_request(fast, true).unwrap();
+
+    let fast_response = tokio::time::timeout(Duration::from_millis(400), fast_future)
+        .await
+        .expect("fast response waited behind the slow stream")
+        .expect("fast response error");
+    let fast_elapsed = started.elapsed();
+    assert!(
+        fast_elapsed < Duration::from_millis(400),
+        "fast response took {fast_elapsed:?}"
+    );
+    assert_eq!(collect_h2_body(fast_response.into_body()).await, b"/fast");
+
+    let slow_response = tokio::time::timeout(Duration::from_secs(3), slow_future)
+        .await
+        .expect("slow response timed out")
+        .expect("slow response error");
+    assert_eq!(collect_h2_body(slow_response.into_body()).await, b"/slow");
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_response_body_is_captured_in_full() {
+    const BODY: usize = 200 * 1024;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let mut body = req.into_body();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from(vec![b'y'; BODY]), true);
+            });
+        }
+    });
+
+    let capture = harpoon_core::capture::CaptureManager::new();
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-capture", upstream_addr, vec![], Some(capture.clone())).await;
+    capture.start("h2-capture".into(), 1000, 65535, 60).unwrap();
+
+    let mut client = connect_h2(proxy_addr).await;
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("http://localhost/full-response")
+        .body(())
+        .unwrap();
+    let (response_future, mut send) = client.send_request(request, false).unwrap();
+    send.send_data(Bytes::from_static(b"request-payload"), true).unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(10), response_future)
+        .await
+        .expect("response timed out")
+        .expect("response error");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let body = collect_h2_body(response.into_body()).await;
+    assert_eq!(body.len(), BODY);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut expected = b"HTTP/2 200\r\n\r\n".to_vec();
+    expected.extend_from_slice(&body);
+    assert_eq!(
+        captured(&capture, harpoon_core::capture::PacketDirection::ServerToClient),
+        expected
+    );
+    let c2s = captured(&capture, harpoon_core::capture::PacketDirection::ClientToServer);
+    assert!(
+        c2s.windows(b"request-payload".len()).any(|w| w == b"request-payload"),
+        "request body missing from capture"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_request_body_is_captured_in_full() {
+    const BODY: usize = 200 * 1024;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let mut body = req.into_body();
+                let mut total = 0usize;
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                    total += chunk.len();
+                }
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from(format!("len: {total}")), true);
+            });
+        }
+    });
+
+    let capture = harpoon_core::capture::CaptureManager::new();
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-capture", upstream_addr, vec![], Some(capture.clone())).await;
+    capture.start("h2-capture".into(), 1000, 65535, 60).unwrap();
+
+    let mut client = connect_h2(proxy_addr).await;
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("http://localhost/full-request")
+        .body(())
+        .unwrap();
+    let (response_future, mut send) = client.send_request(request, false).unwrap();
+    let payload = vec![b'x'; BODY];
+    for chunk in payload.chunks(16 * 1024) {
+        send.send_data(Bytes::copy_from_slice(chunk), false).unwrap();
+    }
+    send.send_data(Bytes::new(), true).unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(10), response_future)
+        .await
+        .expect("response timed out")
+        .expect("response error");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        collect_h2_body(response.into_body()).await,
+        format!("len: {BODY}").into_bytes()
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut expected = b"POST /full-request HTTP/2\r\n\r\n".to_vec();
+    expected.extend_from_slice(&payload);
+    assert_eq!(
+        captured(&capture, harpoon_core::capture::PacketDirection::ClientToServer),
+        expected
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_capture_is_whole_at_the_default_limit() {
+    const BODY: usize = 200 * 1024;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let mut body = req.into_body();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from(vec![b'y'; BODY]), true);
+            });
+        }
+    });
+
+    let capture = harpoon_core::capture::CaptureManager::new();
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-capture", upstream_addr, vec![], Some(capture.clone())).await;
+    capture.start("h2-capture".into(), 1000, 4096, 60).unwrap();
+
+    let mut client = connect_h2(proxy_addr).await;
+    let request = http::Request::builder()
+        .method("GET")
+        .uri("http://localhost/default-limit")
+        .body(())
+        .unwrap();
+    let (response_future, _send) = client.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(10), response_future)
+        .await
+        .expect("response timed out")
+        .expect("response error");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let body = collect_h2_body(response.into_body()).await;
+    assert_eq!(body.len(), BODY);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut expected = b"HTTP/2 200\r\n\r\n".to_vec();
+    expected.extend_from_slice(&body);
+    let got = captured(&capture, harpoon_core::capture::PacketDirection::ServerToClient);
+    assert_eq!(got.len(), expected.len(), "captured s2c byte count");
+    assert!(
+        got == expected,
+        "the s2c records must concatenate to the header text plus the body"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_capture_stays_silent_without_a_session() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from_static(b"ok"), true);
+                drop(req);
+            });
+        }
+    });
+
+    let capture = harpoon_core::capture::CaptureManager::new();
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-capture", upstream_addr, vec![], Some(capture.clone())).await;
+
+    let mut client = connect_h2(proxy_addr).await;
+    let request = http::Request::builder()
+        .method("GET")
+        .uri("http://localhost/silent")
+        .body(())
+        .unwrap();
+    let (response_future, _send) = client.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), response_future)
+        .await
+        .expect("response timed out")
+        .expect("response error");
+    assert_eq!(collect_h2_body(response.into_body()).await, b"ok");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(capture.get_packets("h2-capture", 0, 1000).is_empty());
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_response_arrives_before_the_request_body_ends() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from_static(b"early"), true);
+                drop(req);
+            });
+        }
+    });
+
+    let (proxy_addr, handle) = start_h2_proxy("h2-early", upstream_addr, vec![], None).await;
+    let mut client = connect_h2(proxy_addr).await;
+
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("http://localhost/early")
+        .body(())
+        .unwrap();
+    let (response_future, mut send) = client.send_request(request, false).unwrap();
+    let sender = tokio::spawn(async move {
+        for _ in 0..10 {
+            if send.send_data(Bytes::from(vec![b'x'; 1024]), false).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = send.send_data(Bytes::new(), true);
+    });
+
+    let response = tokio::time::timeout(Duration::from_millis(400), response_future)
+        .await
+        .expect("response did not arrive while the request body was still sending")
+        .expect("response error");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(collect_h2_body(response.into_body()).await, b"early");
+
+    sender.abort();
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_drop_connection_closes_the_client_connection() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let response = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from_static(b"ok"), true);
+                drop(req);
+            });
+        }
+    });
+
+    let filter = Filter {
+        kind: FilterKind::Substr("blocked".into()),
+        direction: Direction::ClientToServer,
+        action_on_match: FilterAction::DropConnection,
+    };
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-drop-conn", upstream_addr, vec![filter], None).await;
+    let mut client = connect_h2(proxy_addr).await;
+
+    let blocked = http::Request::builder()
+        .method("GET")
+        .uri("http://localhost/blocked")
+        .body(())
+        .unwrap();
+    let (_blocked_future, _blocked_send) = client.send_request(blocked, true).unwrap();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let second_works = match client.ready().await {
+        Ok(mut ready) => {
+            let request = http::Request::builder()
+                .method("GET")
+                .uri("http://localhost/second")
+                .body(())
+                .unwrap();
+            match ready.send_request(request, true) {
+                Ok((future, _send)) => {
+                    tokio::time::timeout(Duration::from_secs(1), future)
+                        .await
+                        .map(|result| result.is_ok())
+                        .unwrap_or(false)
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    };
+    assert!(
+        !second_works,
+        "a second stream succeeded after DropConnection should have closed the connection"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_dropped_response_is_answered_with_403() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.expect("upstream h2 handshake");
+        while let Some(result) = conn.accept().await {
+            let (req, mut respond) = result.expect("upstream accept");
+            tokio::spawn(async move {
+                let path = req.uri().path().to_string();
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("x-echo-path", path)
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                let _ = send.send_data(Bytes::from_static(b"SECRET"), true);
+                drop(req);
+            });
+        }
+    });
+
+    let filter = Filter {
+        kind: FilterKind::Substr("/drop-response".into()),
+        direction: Direction::ServerToClient,
+        action_on_match: FilterAction::Drop,
+    };
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-drop-resp", upstream_addr, vec![filter], None).await;
+
+    let mut client = connect_h2(proxy_addr).await;
+    let request = http::Request::builder()
+        .method("GET")
+        .uri("http://localhost/drop-response")
+        .body(())
+        .unwrap();
+    let (response_future, _send) = client.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), response_future)
+        .await
+        .expect("response timed out")
+        .expect("response error");
+
+    assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+    let body = collect_h2_body(response.into_body()).await;
+    assert_eq!(body, b"Blocked by filter");
+    assert_ne!(body, b"SECRET");
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+// -- HTTP/2 stream lifetime regressions --
+
+#[cfg(feature = "http2")]
+use std::pin::Pin;
+#[cfg(feature = "http2")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "http2")]
+use std::sync::Arc;
+#[cfg(feature = "http2")]
+use std::task::{Context, Poll};
+#[cfg(feature = "http2")]
+use tokio::io::{AsyncRead, AsyncWrite};
+
+#[cfg(feature = "http2")]
+type H2Handler = Arc<
+    dyn Fn(
+            http::Request<h2::RecvStream>,
+            h2::server::SendResponse<Bytes>,
+        ) -> futures_util::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
+#[cfg(feature = "http2")]
+fn h2_handler<F>(f: F) -> H2Handler
+where
+    F: Fn(
+            http::Request<h2::RecvStream>,
+            h2::server::SendResponse<Bytes>,
+        ) -> futures_util::future::BoxFuture<'static, ()>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(f)
+}
+
+#[cfg(feature = "http2")]
+async fn spawn_h2_upstream(handler: H2Handler) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(stream) => stream,
+                Err(_) => break,
+            };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut conn = match h2::server::handshake(stream).await {
+                    Ok(conn) => conn,
+                    Err(_) => return,
+                };
+                while let Some(result) = conn.accept().await {
+                    match result {
+                        Ok((request, respond)) => {
+                            tokio::spawn(handler(request, respond));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Connect and report when the client connection future finishes.
+#[cfg(feature = "http2")]
+async fn connect_h2_watched(
+    proxy_addr: SocketAddr,
+) -> (h2::client::SendRequest<Bytes>, Arc<AtomicBool>) {
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let (client, conn) = tokio::time::timeout(Duration::from_secs(5), h2::client::handshake(tcp))
+        .await
+        .expect("H2 client handshake timed out")
+        .expect("H2 client handshake failed");
+    let open = Arc::new(AtomicBool::new(true));
+    let flag = open.clone();
+    tokio::spawn(async move {
+        let _ = conn.await;
+        flag.store(false, Ordering::SeqCst);
+    });
+    (client.ready().await.unwrap(), open)
+}
+
+#[cfg(feature = "http2")]
+async fn wait_for_conn_close(open: &AtomicBool, limit: Duration) -> bool {
+    let started = std::time::Instant::now();
+    while open.load(Ordering::SeqCst) && started.elapsed() < limit {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    !open.load(Ordering::SeqCst)
+}
+
+#[cfg(feature = "http2")]
+fn ok_upstream_response() -> http::Response<()> {
+    http::Response::builder().status(200).body(()).unwrap()
+}
+
+#[cfg(feature = "http2")]
+fn h2_get(path: &str) -> http::Request<()> {
+    http::Request::builder()
+        .method("GET")
+        .uri(format!("http://localhost{path}"))
+        .body(())
+        .unwrap()
+}
+
+#[cfg(feature = "http2")]
+fn h2_post(path: &str) -> http::Request<()> {
+    http::Request::builder()
+        .method("POST")
+        .uri(format!("http://localhost{path}"))
+        .body(())
+        .unwrap()
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_a_reset_stream_does_not_wedge_the_connection() {
+    let big = vec![b'b'; 2 * 1024 * 1024];
+    let upstream = spawn_h2_upstream(h2_handler(move |req, mut respond| {
+        let big = big.clone();
+        Box::pin(async move {
+            let path = req.uri().path().to_string();
+            let mut send = respond.send_response(ok_upstream_response(), false).unwrap();
+            if path == "/big" {
+                for chunk in big.chunks(16 * 1024) {
+                    if send.send_data(Bytes::copy_from_slice(chunk), false).is_err() {
+                        return;
+                    }
+                }
+                let _ = send.send_data(Bytes::new(), true);
+            } else {
+                let _ = send.send_data(Bytes::from_static(b"ok-small"), true);
+            }
+        })
+    }))
+    .await;
+
+    let (proxy_addr, handle) = start_h2_proxy("h2-reset", upstream, vec![], None).await;
+    let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+
+    let (future, _) = client.send_request(h2_get("/big"), true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("big response timed out")
+        .expect("big response error");
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(5), body.data())
+        .await
+        .expect("first body chunk timed out")
+        .expect("first body chunk missing")
+        .expect("first body chunk error");
+    assert_eq!(first.len(), 16 * 1024);
+    drop(body);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (future, _send) = client.send_request(h2_get("/small"), true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(1), future)
+        .await
+        .expect("small response did not answer within 1 s after the reset")
+        .expect("small response error");
+    let small = tokio::time::timeout(
+        Duration::from_secs(1),
+        collect_h2_body(response.into_body()),
+    )
+    .await
+    .expect("small response body did not arrive within 1 s after the reset");
+    assert_eq!(small, b"ok-small", "small response body");
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_an_early_answer_does_not_block_the_next_stream() {
+    const BODY: usize = 204800;
+    let upstream = spawn_h2_upstream(h2_handler(|req, mut respond| {
+        Box::pin(async move {
+            let path = req.uri().path().to_string();
+            if path == "/early" {
+                let mut send = respond.send_response(ok_upstream_response(), false).unwrap();
+                let _ = send.send_data(Bytes::from_static(b"ok-no-read"), true);
+                drop(req);
+            } else {
+                let mut total = 0usize;
+                let mut body = req.into_body();
+                while let Some(chunk) = body.data().await {
+                    if let Ok(chunk) = chunk {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        total += chunk.len();
+                    }
+                }
+                let mut send = respond.send_response(ok_upstream_response(), false).unwrap();
+                let _ = send.send_data(Bytes::from(format!("len: {total}")), true);
+            }
+        })
+    }))
+    .await;
+
+    let (proxy_addr, handle) = start_h2_proxy("h2-early-next", upstream, vec![], None).await;
+    let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+
+    let (future, mut send) = client.send_request(h2_post("/early"), false).unwrap();
+    let payload = vec![b'x'; BODY];
+    // The pause keeps the body mid-flight while the upstream reset lands, so
+    // the upload cannot drain before the stream wedges.
+    send.send_data(Bytes::copy_from_slice(&payload[..16 * 1024]), false)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for chunk in payload[16 * 1024..].chunks(16 * 1024) {
+        if send.send_data(Bytes::copy_from_slice(chunk), false).is_err() {
+            break;
+        }
+    }
+    let _ = send.send_data(Bytes::new(), true);
+    let response = tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("early response timed out")
+        .expect("early response error");
+    assert_eq!(
+        collect_h2_body(response.into_body()).await,
+        b"ok-no-read",
+        "early response body"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (future, mut send) = client.send_request(h2_post("/echo"), false).unwrap();
+    send.send_data(Bytes::from_static(b"ping"), true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(1), future)
+        .await
+        .expect("the next POST did not answer within 1 s")
+        .expect("the next POST response error");
+    assert_eq!(
+        collect_h2_body(response.into_body()).await,
+        b"len: 4",
+        "the next POST body"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_a_finished_response_ends_a_stalled_upload() {
+    let upstream = spawn_h2_upstream(h2_handler(|req, mut respond| {
+        Box::pin(async move {
+            let path = req.uri().path().to_string();
+            if path == "/first" {
+                let mut send = respond.send_response(ok_upstream_response(), false).unwrap();
+                let _ = send.send_data(Bytes::from_static(b"first-ok"), true);
+                tokio::spawn(async move {
+                    let _req = req;
+                    std::future::pending::<()>().await;
+                });
+            } else {
+                let mut total = 0usize;
+                let mut body = req.into_body();
+                while let Some(chunk) = body.data().await {
+                    if let Ok(chunk) = chunk {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        total += chunk.len();
+                    }
+                }
+                let mut send = respond.send_response(ok_upstream_response(), false).unwrap();
+                let _ = send.send_data(Bytes::from(format!("len: {total}")), true);
+            }
+        })
+    }))
+    .await;
+
+    let (proxy_addr, handle) = start_h2_proxy("h2-stall-end", upstream, vec![], None).await;
+    let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+
+    const BODY: usize = 128 * 1024;
+    let payload = vec![b'u'; BODY];
+    let (future, mut send) = client.send_request(h2_post("/first"), false).unwrap();
+    send.send_data(Bytes::copy_from_slice(&payload[..16 * 1024]), false)
+        .unwrap();
+    // The pause keeps the body mid-flight while the response wins the select,
+    // so the stalled half has consumed only part of the upstream window.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for chunk in payload[16 * 1024..].chunks(16 * 1024) {
+        if send.send_data(Bytes::copy_from_slice(chunk), false).is_err() {
+            break;
+        }
+    }
+    let _ = send.send_data(Bytes::new(), true);
+    let response = tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("first response timed out")
+        .expect("first response error");
+    assert_eq!(
+        collect_h2_body(response.into_body()).await,
+        b"first-ok",
+        "first response body"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (future, mut send) = client.send_request(h2_post("/second"), false).unwrap();
+    send.send_data(Bytes::from_static(b"ping"), true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(1), future)
+        .await
+        .expect("the second POST did not answer within 1 s")
+        .expect("the second POST response error");
+    assert_eq!(
+        collect_h2_body(response.into_body()).await,
+        b"len: 4",
+        "the second POST body"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_drop_connection_ends_the_connection_during_an_upload() {
+    let upstream = spawn_h2_upstream(h2_handler(|req, mut respond| {
+        Box::pin(async move {
+            let response = http::Response::builder()
+                .status(200)
+                .header("x-kill", "yes")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            let _ = send.send_data(Bytes::from_static(b"leaked"), true);
+            drop(req);
+        })
+    }))
+    .await;
+
+    let filter = Filter {
+        kind: FilterKind::Substr("x-kill: yes".into()),
+        direction: Direction::ServerToClient,
+        action_on_match: FilterAction::DropConnection,
+    };
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-kill-upload", upstream, vec![filter], None).await;
+    let (mut client, open) = connect_h2_watched(proxy_addr).await;
+
+    let (future, mut send) = client.send_request(h2_post("/upload"), false).unwrap();
+    tokio::spawn(async move {
+        for _ in 0..20 {
+            if send
+                .send_data(Bytes::from(vec![b'u'; 16 * 1024]), false)
+                .is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = send.send_data(Bytes::new(), true);
+    });
+
+    let closed = wait_for_conn_close(&open, Duration::from_secs(1)).await;
+    assert!(
+        closed,
+        "the client connection stayed open after DropConnection on the response headers"
+    );
+    drop(future);
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_drop_connection_on_request_headers_closes_the_connection() {
+    let upstream = spawn_h2_upstream(h2_handler(|req, mut respond| {
+        Box::pin(async move {
+            let mut send = respond.send_response(ok_upstream_response(), false).unwrap();
+            let _ = send.send_data(Bytes::from_static(b"ok"), true);
+            drop(req);
+        })
+    }))
+    .await;
+
+    let filter = Filter {
+        kind: FilterKind::Substr("blocked".into()),
+        direction: Direction::ClientToServer,
+        action_on_match: FilterAction::DropConnection,
+    };
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-kill-request", upstream, vec![filter], None).await;
+    let (mut client, open) = connect_h2_watched(proxy_addr).await;
+
+    let (_future, _send) = client.send_request(h2_get("/blocked"), true).unwrap();
+    let closed = wait_for_conn_close(&open, Duration::from_secs(1)).await;
+    assert!(
+        closed,
+        "the client connection stayed open after DropConnection on the request headers"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_an_upstream_disconnect_closes_the_client_connection() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(stream).await.unwrap();
+        if let Some(Ok((_req, mut respond))) = conn.accept().await {
+            let mut send = respond.send_response(ok_upstream_response(), false).unwrap();
+            let _ = send.send_data(Bytes::from_static(b"first"), true);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(800), conn.accept()).await;
+        drop(conn);
+    });
+
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-upstream-gone", upstream_addr, vec![], None).await;
+    let (mut client, open) = connect_h2_watched(proxy_addr).await;
+
+    let (future, _send) = client.send_request(h2_get("/first"), true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("first response timed out")
+        .expect("first response error");
+    assert_eq!(
+        collect_h2_body(response.into_body()).await,
+        b"first",
+        "first response body"
+    );
+
+    let closed = wait_for_conn_close(&open, Duration::from_secs(1)).await;
+    assert!(
+        closed,
+        "the client connection stayed open after the upstream connection died"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_a_failed_upstream_handshake_closes_the_client_connection() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        drop(stream);
+    });
+
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-bad-upstream", upstream_addr, vec![], None).await;
+
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let handshake =
+        tokio::time::timeout(Duration::from_secs(2), h2::client::handshake(tcp)).await;
+    if let Ok(Ok((_client, conn))) = handshake {
+        let closed = tokio::time::timeout(Duration::from_secs(1), conn).await;
+        assert!(
+            closed.is_ok(),
+            "the client connection stayed open after the upstream handshake failed"
+        );
+    }
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+struct CountingStream {
+    inner: TcpStream,
+    received: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "http2")]
+impl AsyncRead for CountingStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let read = buf.filled().len() - before;
+            this.received.fetch_add(read as u64, Ordering::SeqCst);
+        }
+        result
+    }
+}
+
+#[cfg(feature = "http2")]
+impl AsyncWrite for CountingStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Resident memory of this process in MiB, from /proc: the proxy runs inside
+/// the test process.
+#[cfg(feature = "http2")]
+fn rss_mib() -> usize {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .and_then(|line| {
+                    line.split_whitespace()
+                        .next()
+                        .and_then(|value| value.parse::<usize>().ok())
+                })
+        })
+        .unwrap_or(0)
+        / 1024
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_outbound_data_waits_for_the_peer_window() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let received = Arc::new(AtomicU64::new(0));
+    let counter = received.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let counting = CountingStream {
+            inner: stream,
+            received: counter,
+        };
+        let mut conn = h2::server::handshake(counting).await.unwrap();
+        while let Some(result) = conn.accept().await {
+            let (request, respond) = match result {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let _held = (request, respond);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-window", upstream_addr, vec![], None).await;
+    let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+
+    let (future, mut send) = client.send_request(h2_post("/sink"), false).unwrap();
+    let rss_before = rss_mib();
+    let chunk = Bytes::from(vec![b'x'; 16 * 1024]);
+    for _ in 0..16 * 1024 * 1024 / (16 * 1024) {
+        send.send_data(chunk.clone(), false).unwrap();
+    }
+    send.send_data(Bytes::new(), true).unwrap();
+
+    // Absorption shows up as RSS growth long before the half completes and
+    // counts the body; watch both signals for a bounded time.
+    let mut counted = 0u64;
+    let mut peak_growth = 0;
+    for _ in 0..75 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        counted = handle.stats_snapshot().remove(0).bytes_client_to_server;
+        peak_growth = peak_growth.max(rss_mib().saturating_sub(rss_before));
+        if counted > 128 * 1024 || peak_growth >= 8 {
+            break;
+        }
+    }
+    let forwarded = received.load(Ordering::SeqCst);
+    assert!(
+        forwarded <= 128 * 1024,
+        "the proxy put {forwarded} bytes on the wire while the peer window is 64 KiB"
+    );
+    assert!(
+        counted <= 128 * 1024,
+        "the proxy counted {counted} forwarded body bytes while the peer window is 64 KiB"
+    );
+    assert!(
+        peak_growth < 8,
+        "the proxy absorbed the upload in memory: RSS grew by {peak_growth} MiB with 16 MiB queued"
+    );
+
+    let mut future = Box::pin(future);
+    let still_open = tokio::time::timeout(Duration::from_millis(100), &mut future)
+        .await
+        .is_err();
+    assert!(still_open, "the stream ended while the upstream still held it");
+
+    drop(future);
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_stops_at_max_concurrent_streams() {
+    let upstream = spawn_h2_upstream(h2_handler(|request, respond| {
+        Box::pin(async move {
+            let _held = (request, respond);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+    }))
+    .await;
+
+    let (proxy_addr, handle) =
+        start_h2_proxy("h2-max-streams", upstream, vec![], None).await;
+    let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+
+    let mut futures = Vec::new();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        let (future, _send) = client.send_request(h2_get("/hold"), true).unwrap();
+        futures.push(future);
+    }
+    let extra = client.send_request(h2_get("/hold"), true);
+    let cannot_open = match extra {
+        Err(_) => true,
+        Ok(_) => tokio::time::timeout(Duration::from_millis(300), client.ready())
+            .await
+            .is_err(),
+    };
+    assert!(
+        cannot_open,
+        "the client could open a 201st stream past the limit"
+    );
+
+    let pending = futures_util::future::join_all(futures.into_iter().map(|future| async move {
+        tokio::time::timeout(Duration::from_millis(100), future)
+            .await
+            .is_err()
+    }))
+    .await;
+    assert!(
+        pending.iter().all(|&still_pending| still_pending),
+        "a held stream answered instead of staying pending"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_capture_rows_carry_the_filter_flags() {
+    let upstream = spawn_h2_upstream(h2_handler(|req, mut respond| {
+        Box::pin(async move {
+            let mut body = req.into_body();
+            while let Some(chunk) = body.data().await {
+                if let Ok(chunk) = chunk {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("x-echo", "yes")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            let _ = send.send_data(Bytes::from_static(b"SECRET"), true);
+        })
+    }))
+    .await;
+
+    let request_filter = Filter {
+        kind: FilterKind::Substr("/drop".into()),
+        direction: Direction::ClientToServer,
+        action_on_match: FilterAction::Drop,
+    };
+    let capture = harpoon_core::capture::CaptureManager::new();
+    let (proxy_addr, handle) = start_h2_proxy(
+        "h2-row-request",
+        upstream,
+        vec![request_filter],
+        Some(capture.clone()),
+    )
+    .await;
+    capture
+        .start("h2-row-request".into(), 1000, 65535, 60)
+        .unwrap();
+
+    let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+    let (future, mut send) = client.send_request(h2_post("/drop"), false).unwrap();
+    for chunk in vec![b'x'; 64 * 1024].chunks(16 * 1024) {
+        send.send_data(Bytes::copy_from_slice(chunk), false).unwrap();
+    }
+    send.send_data(Bytes::new(), true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("dropped request timed out")
+        .expect("dropped request error");
+    assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let rows = capture.get_packets("h2-row-request", 0, 100);
+    assert!(
+        rows.iter().any(|packet| packet.direction
+            == harpoon_core::capture::PacketDirection::ClientToServer
+            && packet.was_dropped
+            && packet.filter_matched.as_deref() == Some("filter#0")),
+        "a dropped request row must carry the filter flags: {rows:?}"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+
+    let response_filter = Filter {
+        kind: FilterKind::Substr("x-echo: yes".into()),
+        direction: Direction::ServerToClient,
+        action_on_match: FilterAction::Drop,
+    };
+    let upstream = spawn_h2_upstream(h2_handler(|req, mut respond| {
+        Box::pin(async move {
+            let mut body = req.into_body();
+            while let Some(chunk) = body.data().await {
+                if let Ok(chunk) = chunk {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("x-echo", "yes")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            let _ = send.send_data(Bytes::from_static(b"SECRET"), true);
+        })
+    }))
+    .await;
+    let capture = harpoon_core::capture::CaptureManager::new();
+    let (proxy_addr, handle) = start_h2_proxy(
+        "h2-row-response",
+        upstream,
+        vec![response_filter],
+        Some(capture.clone()),
+    )
+    .await;
+    capture
+        .start("h2-row-response".into(), 1000, 65535, 60)
+        .unwrap();
+
+    let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+    let (future, _send) = client.send_request(h2_get("/x"), true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("dropped response timed out")
+        .expect("dropped response error");
+    assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let rows = capture.get_packets("h2-row-response", 0, 100);
+    assert!(
+        rows.iter().any(|packet| packet.direction
+            == harpoon_core::capture::PacketDirection::ServerToClient
+            && packet.was_dropped
+            && packet.filter_matched.as_deref() == Some("filter#0")),
+        "a dropped response row must carry the filter flags: {rows:?}"
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+}
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_http2_response_filters_are_counted_and_reported() {
+    let upstream = spawn_h2_upstream(h2_handler(|req, mut respond| {
+        Box::pin(async move {
+            let mut body = req.into_body();
+            while let Some(chunk) = body.data().await {
+                if let Ok(chunk) = chunk {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+            }
+            let response = http::Response::builder()
+                .status(200)
+                .header("x-echo", "yes")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            let _ = send.send_data(Bytes::from_static(b"body"), true);
+        })
+    }))
+    .await;
+
+    for action in [FilterAction::TapOnly, FilterAction::Drop] {
+        let filter = Filter {
+            kind: FilterKind::Substr("x-echo: yes".into()),
+            direction: Direction::ServerToClient,
+            action_on_match: action.clone(),
+        };
+        let (proxy_addr, handle) =
+            start_h2_proxy("h2-resp-filter", upstream, vec![filter], None).await;
+        let mut events = handle.subscribe_events();
+        let (mut client, _open) = connect_h2_watched(proxy_addr).await;
+
+        let (future, _send) = client.send_request(h2_get("/x"), true).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), future)
+            .await
+            .expect("response timed out")
+            .expect("response error");
+        let expected_status = if action == FilterAction::Drop {
+            http::StatusCode::FORBIDDEN
+        } else {
+            http::StatusCode::OK
+        };
+        assert_eq!(response.status(), expected_status);
+        let _ = collect_h2_body(response.into_body()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let stats = handle.stats_snapshot().remove(0);
+        assert_eq!(
+            stats.filter_matches, 1,
+            "a response filter match must be counted for {action:?}"
+        );
+
+        let mut match_events = 0;
+        let mut drop_events = 0;
+        while let Ok(event) = events.try_recv() {
+            match event.kind {
+                harpoon_core::types::event::EventKind::FilterMatch { .. } => match_events += 1,
+                harpoon_core::types::event::EventKind::FilterDrop { .. } => drop_events += 1,
+                _ => {}
+            }
+        }
+        if action == FilterAction::Drop {
+            assert_eq!(drop_events, 1, "a dropped response must send FilterDrop");
+            assert_eq!(match_events, 0);
+        } else {
+            assert_eq!(match_events, 1, "a tapped response must send FilterMatch");
+            assert_eq!(drop_events, 0);
+        }
+
+        handle.stop();
+        handle.shutdown().await;
+    }
+}
