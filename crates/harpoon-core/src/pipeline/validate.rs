@@ -93,14 +93,14 @@ pub fn validate(pipeline: &Pipeline) -> ValidationResult {
 
     // Source should not have incoming edges
     for &src_id in &sources {
-        if pipeline.incoming_edges(src_id).len() > 0 {
+        if !pipeline.incoming_edges(src_id).is_empty() {
             errors.push(ValidationError::SourceHasIncoming(src_id));
         }
     }
 
     // Sinks should not have outgoing edges
     for &sink_id in &sinks {
-        if pipeline.outgoing_edges(sink_id).len() > 0 {
+        if !pipeline.outgoing_edges(sink_id).is_empty() {
             errors.push(ValidationError::SinkHasOutgoing(sink_id));
         }
     }
@@ -160,13 +160,13 @@ fn topological_sort(pipeline: &Pipeline) -> Option<Vec<NodeId>> {
 
     for node in &pipeline.nodes {
         in_degree.entry(node.id).or_insert(0);
-        adj.entry(node.id).or_insert_with(Vec::new);
+        adj.entry(node.id).or_default();
     }
 
     for edge in &pipeline.edges {
         *in_degree.entry(edge.to_node).or_insert(0) += 1;
         adj.entry(edge.from_node)
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(edge.to_node);
     }
 

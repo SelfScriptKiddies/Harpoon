@@ -22,7 +22,7 @@ pub struct SimulationStep {
 /// This doesn't actually send network traffic — it walks the DAG and evaluates filters.
 pub fn simulate(pipeline: &Pipeline, payload: &[u8], direction: Direction) -> SimulationResult {
     let mut steps = Vec::new();
-    let mut current_data = payload;
+    let current_data = payload;
     let mut dropped = false;
 
     // Get topological order

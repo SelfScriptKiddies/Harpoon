@@ -54,12 +54,11 @@ pub async fn handle_tls_connection(
 
         TlsMode::Terminate => {
             // Peek at ClientHello to extract SNI
-            let sni = peek_sni(&client_stream).await.unwrap_or_default();
-            let server_name = if sni.is_empty() {
-                target_addr.ip().to_string()
-            } else {
-                sni
-            };
+            let client_hello = peek_client_hello(&client_stream).await.unwrap_or_default();
+            let server_name = client_hello
+                .server_name
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| target_addr.ip().to_string());
 
             let server_config = ca.get_or_create_server_config(&server_name)?;
             let acceptor = TlsAcceptor::from(server_config);
@@ -106,33 +105,50 @@ pub async fn handle_tls_connection(
         }
 
         TlsMode::Mitm => {
-            let sni = peek_sni(&client_stream).await.unwrap_or_default();
-            let server_name = if sni.is_empty() {
-                target_addr.ip().to_string()
-            } else {
-                sni
-            };
-
-            // Upstream leg first: the client-facing leaf mirrors the upstream
-            // certificate, and a dead upstream fails before the client ends.
-            let upstream_tcp = tokio::net::TcpStream::connect(target_addr)
-                .await
-                .map_err(|e| HarpoonError::UpstreamConnect {
-                    addr: target_addr,
-                    source: e,
-                })?;
-
-            let client_config = upstream_client_config(trust_upstream)?;
-            let connector = TlsConnector::from(Arc::new(client_config));
+            let client_hello = peek_client_hello(&client_stream).await.unwrap_or_default();
+            let server_name = client_hello
+                .server_name
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| target_addr.ip().to_string());
 
             let dns_name = ServerName::try_from(server_name.clone()).map_err(|e| {
                 HarpoonError::Config(format!("invalid server name '{server_name}': {e}"))
             })?;
 
-            let tls_upstream = connector
-                .connect(dns_name, upstream_tcp)
-                .await
-                .map_err(|e| HarpoonError::Config(format!("TLS upstream connect failed: {e}")))?;
+            // An alert ends the connection, so every attempt reconnects.
+            let offer = upstream_alpn(client_hello.alpn.as_deref());
+            let attempts = offer.attempts();
+            let mut connected = None;
+            for (index, protocols) in attempts.iter().enumerate() {
+                let upstream_tcp =
+                    tokio::net::TcpStream::connect(target_addr)
+                        .await
+                        .map_err(|e| HarpoonError::UpstreamConnect {
+                            addr: target_addr,
+                            source: e,
+                        })?;
+
+                let client_config = upstream_client_config(trust_upstream, protocols)?;
+                let connector = TlsConnector::from(Arc::new(client_config));
+
+                match connector.connect(dns_name.clone(), upstream_tcp).await {
+                    Ok(tls) => {
+                        connected = Some(tls);
+                        break;
+                    }
+                    Err(e) => {
+                        let retry = is_no_application_protocol(&e) && index + 1 < attempts.len();
+                        if !retry {
+                            return Err(HarpoonError::Config(format!(
+                                "TLS upstream connect failed: {e}"
+                            )));
+                        }
+                    }
+                }
+            }
+            let tls_upstream = connected.ok_or_else(|| {
+                HarpoonError::Config("no upstream ALPN attempt succeeded".to_string())
+            })?;
 
             let (_, upstream_state) = tls_upstream.get_ref();
             let upstream_leaf = upstream_state
@@ -214,9 +230,12 @@ pub async fn handle_tls_connection(
 }
 
 /// Upstream TLS client configuration. `trust_upstream` skips chain and name
-/// validation but keeps handshake signature checks; ALPN offers h2 and http/1.1.
-fn upstream_client_config(trust_upstream: bool) -> Result<ClientConfig, HarpoonError> {
-    let mut client_config = if trust_upstream {
+/// validation but keeps handshake signature checks.
+fn upstream_client_config(
+    trust_upstream: bool,
+    alpn: &[&[u8]],
+) -> Result<ClientConfig, HarpoonError> {
+    let client_config = if trust_upstream {
         let verifier = accept_any_verifier()?;
         ClientConfig::builder()
             .dangerous()
@@ -231,9 +250,14 @@ fn upstream_client_config(trust_upstream: bool) -> Result<ClientConfig, HarpoonE
     };
 
     #[cfg(feature = "http2")]
-    {
-        client_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    }
+    let client_config = {
+        let mut with_alpn = client_config;
+        with_alpn.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        with_alpn
+    };
+
+    #[cfg(not(feature = "http2"))]
+    let _ = alpn;
 
     Ok(client_config)
 }
@@ -421,6 +445,7 @@ where
     copied
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_bidirectional<C, U>(
     client: C,
     upstream: U,
@@ -481,90 +506,215 @@ where
     Ok(())
 }
 
-/// Peek at the TLS ClientHello to extract SNI without consuming the stream.
-/// Uses tokio's peek() on the TCP stream.
-async fn peek_sni(stream: &tokio::net::TcpStream) -> Option<String> {
-    let mut buf = [0u8; 1024];
-    let n = stream.peek(&mut buf).await.ok()?;
-    if n < 5 {
-        return None;
-    }
+/// SNI and ALPN of a peeked ClientHello.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClientHello {
+    pub server_name: Option<String>,
+    /// None when the list could not be read (not parseable or cut off).
+    pub alpn: Option<Vec<Vec<u8>>>,
+}
 
-    // TLS record: type=0x16 (handshake), version, length
-    if buf[0] != 0x16 {
-        return None;
+/// Upstream protocols to offer, chosen from what the client asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlpnOffer {
+    None,
+    Http1,
+    Http1ThenH2,
+    H2,
+}
+
+const HTTP1: &[u8] = b"http/1.1";
+const H2: &[u8] = b"h2";
+const EMPTY: &[&[u8]] = &[];
+const HTTP1_ONLY: &[&[u8]] = &[HTTP1];
+const H2_ONLY: &[&[u8]] = &[H2];
+const HTTP1_THEN_H2: &[&[&[u8]]] = &[HTTP1_ONLY, H2_ONLY];
+const EMPTY_ONLY: &[&[&[u8]]] = &[EMPTY];
+
+impl AlpnOffer {
+    /// Protocol lists to try in order; an alert ends an attempt's connection.
+    fn attempts(self) -> &'static [&'static [&'static [u8]]] {
+        match self {
+            AlpnOffer::None => EMPTY_ONLY,
+            AlpnOffer::Http1 => &[HTTP1_ONLY],
+            AlpnOffer::Http1ThenH2 => HTTP1_THEN_H2,
+            AlpnOffer::H2 => &[H2_ONLY],
+        }
+    }
+}
+
+fn upstream_alpn(client_alpn: Option<&[Vec<u8>]>) -> AlpnOffer {
+    let Some(protocols) = client_alpn else {
+        return AlpnOffer::Http1;
+    };
+    let http1 = protocols.iter().any(|p| p.as_slice() == HTTP1);
+    let h2 = protocols.iter().any(|p| p.as_slice() == H2);
+    match (http1, h2) {
+        (true, true) => AlpnOffer::Http1ThenH2,
+        (true, false) => AlpnOffer::Http1,
+        (false, true) => AlpnOffer::H2,
+        (false, false) => AlpnOffer::None,
+    }
+}
+
+fn is_no_application_protocol(error: &std::io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::AlertReceived(
+            rustls::AlertDescription::NoApplicationProtocol
+        ))
+    )
+}
+
+/// Largest ClientHello the peek reads: current browsers send 1700 to 1900
+/// bytes and put ALPN near the end.
+const CLIENT_HELLO_MAX: usize = 8192;
+
+/// How long to wait for the rest of the record after the first bytes.
+const CLIENT_HELLO_WAIT: Duration = Duration::from_millis(1000);
+
+/// Peek at the TLS ClientHello without consuming the stream.
+async fn peek_client_hello(stream: &tokio::net::TcpStream) -> Option<ClientHello> {
+    let mut buf = [0u8; CLIENT_HELLO_MAX];
+    fill_client_hello(&mut buf, &mut SocketPeek { stream }).await
+}
+
+/// A peek operation: report what the peer has buffered, consuming nothing.
+trait Peek {
+    fn peek(&mut self, buf: &mut [u8])
+        -> impl std::future::Future<Output = std::io::Result<usize>>;
+}
+
+struct SocketPeek<'a> {
+    stream: &'a tokio::net::TcpStream,
+}
+
+impl Peek for SocketPeek<'_> {
+    fn peek(
+        &mut self,
+        buf: &mut [u8],
+    ) -> impl std::future::Future<Output = std::io::Result<usize>> {
+        self.stream.peek(buf)
+    }
+}
+
+/// Fill `buf` with the ClientHello the peer has buffered so far, waiting up
+/// to CLIENT_HELLO_WAIT for the bytes the record header announces. Cut off
+/// means `alpn: None`.
+async fn fill_client_hello(buf: &mut [u8], peek: &mut impl Peek) -> Option<ClientHello> {
+    let started = tokio::time::Instant::now();
+    // The five header bytes must be whole before anything parses.
+    let mut n = 0;
+    while n < 5 {
+        n = peek.peek(&mut buf[..5]).await.ok()?;
+        if n >= 5 {
+            break;
+        }
+        if started.elapsed() >= CLIENT_HELLO_WAIT {
+            return parse_client_hello(&buf[..n]);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    let total = 5 + record_len.min(n - 5);
-    let handshake = &buf[5..total];
+    let wanted = (5 + record_len).min(buf.len());
+    loop {
+        let n = peek.peek(&mut buf[..wanted]).await.ok()?;
+        if n >= wanted || started.elapsed() >= CLIENT_HELLO_WAIT {
+            return parse_client_hello(&buf[..n]);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
-    if handshake.is_empty() || handshake[0] != 0x01 {
-        return None; // Not ClientHello
+/// Parse a TLS record that starts with a ClientHello. A cut-off hello yields
+/// what was read so far with `alpn: None`.
+fn parse_client_hello(record: &[u8]) -> Option<ClientHello> {
+    if record.len() < 5 || record[0] != 0x16 {
+        return None;
     }
 
-    // Skip handshake header (4 bytes), client version (2), random (32)
+    let record_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+    let end = (5 + record_len).min(record.len());
+    let hs = &record[5..end];
+    if hs.len() < 4 || hs[0] != 0x01 {
+        return None;
+    }
+
+    let mut out = ClientHello::default();
+    // Handshake header (4), client version (2), random (32)
     let mut pos = 4 + 2 + 32;
-    if pos >= handshake.len() {
-        return None;
-    }
-
-    // Session ID
-    let session_len = handshake[pos] as usize;
+    let Some(session_len) = hs.get(pos).map(|b| *b as usize) else {
+        return Some(out);
+    };
     pos += 1 + session_len;
-    if pos + 2 > handshake.len() {
-        return None;
-    }
-
-    // Cipher suites
-    let cipher_len = u16::from_be_bytes([handshake[pos], handshake[pos + 1]]) as usize;
-    pos += 2 + cipher_len;
-    if pos + 1 > handshake.len() {
-        return None;
-    }
-
-    // Compression methods
-    let comp_len = handshake[pos] as usize;
-    pos += 1 + comp_len;
-    if pos + 2 > handshake.len() {
-        return None;
-    }
-
-    // Extensions length
-    let ext_len = u16::from_be_bytes([handshake[pos], handshake[pos + 1]]) as usize;
+    let Some(cipher_len) = read_u16(hs, pos) else {
+        return Some(out);
+    };
+    pos += 2 + cipher_len as usize;
+    let Some(&comp_len) = hs.get(pos) else {
+        return Some(out);
+    };
+    pos += 1 + comp_len as usize;
+    let Some(ext_len) = read_u16(hs, pos) else {
+        return Some(out);
+    };
     pos += 2;
-    let ext_end = (pos + ext_len).min(handshake.len());
+    let ext_end = (pos + ext_len as usize).min(hs.len());
+    let truncated = pos + ext_len as usize > hs.len();
 
     while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([handshake[pos], handshake[pos + 1]]);
-        let ext_data_len = u16::from_be_bytes([handshake[pos + 2], handshake[pos + 3]]) as usize;
+        let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+        let data_len = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
         pos += 4;
-
-        if ext_type == 0x0000 {
-            // SNI extension
-            if pos + 2 > ext_end {
-                return None;
+        let data_end = pos + data_len;
+        if data_end > ext_end {
+            if ext_type == 0x0000 {
+                out.server_name = parse_sni(&hs[pos..ext_end]);
             }
-            let _sni_list_len = u16::from_be_bytes([handshake[pos], handshake[pos + 1]]);
-            pos += 2;
-            if pos + 3 > ext_end {
-                return None;
-            }
-            let _name_type = handshake[pos];
-            let name_len = u16::from_be_bytes([handshake[pos + 1], handshake[pos + 2]]) as usize;
-            pos += 3;
-            if pos + name_len > ext_end {
-                return None;
-            }
-            return std::str::from_utf8(&handshake[pos..pos + name_len])
-                .ok()
-                .map(|s| s.to_string());
+            return Some(out);
         }
 
-        pos += ext_data_len;
+        match ext_type {
+            0x0000 => out.server_name = parse_sni(&hs[pos..data_end]),
+            0x0010 => out.alpn = parse_alpn(&hs[pos..data_end]),
+            _ => {}
+        }
+        pos = data_end;
     }
 
-    None
+    if out.alpn.is_none() && !truncated {
+        out.alpn = Some(Vec::new());
+    }
+    Some(out)
+}
+
+fn read_u16(bytes: &[u8], pos: usize) -> Option<u16> {
+    let slice = bytes.get(pos..pos + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn parse_sni(data: &[u8]) -> Option<String> {
+    let name_len = read_u16(data, 3)? as usize;
+    let name = data.get(5..5 + name_len)?;
+    std::str::from_utf8(name).ok().map(|s| s.to_string())
+}
+
+fn parse_alpn(data: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let list_len = read_u16(data, 0)? as usize;
+    let list = data.get(2..2 + list_len)?;
+    let mut protocols = Vec::new();
+    let mut pos = 0;
+    while pos < list.len() {
+        let len = *list.get(pos)? as usize;
+        pos += 1;
+        let protocol = list.get(pos..pos + len)?;
+        protocols.push(protocol.to_vec());
+        pos += len;
+    }
+    Some(protocols)
 }
 
 async fn emit_event(
@@ -576,5 +726,225 @@ async fn emit_event(
     let _ = event_tx.send(event.clone());
     if let Some(tx) = export_tx {
         let _ = tx.try_send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scripted peek: after every call the buffer has grown to the next
+    /// length, then it stalls. Each read costs `tick` of virtual time so the
+    /// budget shows under paused time.
+    struct ScriptedPeek {
+        hello: Vec<u8>,
+        lengths: Vec<usize>,
+        buffered: usize,
+        next: usize,
+        tick: Duration,
+    }
+
+    impl Peek for ScriptedPeek {
+        async fn peek(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            tokio::time::sleep(self.tick).await;
+            if let Some(&len) = self.lengths.get(self.next) {
+                self.buffered = len;
+                self.next += 1;
+            }
+            let n = self.buffered.min(buf.len());
+            buf[..n].copy_from_slice(&self.hello[..n]);
+            Ok(n)
+        }
+    }
+
+    fn script(hello: &[u8], lengths: Vec<usize>) -> ScriptedPeek {
+        ScriptedPeek {
+            hello: hello.to_vec(),
+            lengths,
+            buffered: 0,
+            next: 0,
+            tick: Duration::from_millis(5),
+        }
+    }
+
+    /// Build one TLS record holding a ClientHello. Extensions before ALPN are
+    /// fixed; padding goes in before ALPN so it can stay the last extension.
+    fn client_hello(sni: Option<&str>, alpn: Option<&[&[u8]]>, padding: usize) -> Vec<u8> {
+        let mut ext = Vec::new();
+
+        if let Some(name) = sni {
+            let name = name.as_bytes();
+            let mut data = Vec::new();
+            data.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+            data.push(0);
+            data.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            data.extend_from_slice(name);
+            ext.extend_from_slice(&0u16.to_be_bytes());
+            ext.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            ext.extend_from_slice(&data);
+        }
+
+        if padding > 0 {
+            ext.extend_from_slice(&0x0015u16.to_be_bytes());
+            ext.extend_from_slice(&(padding as u16).to_be_bytes());
+            ext.extend(std::iter::repeat_n(0u8, padding));
+        }
+
+        if let Some(protocols) = alpn {
+            let mut list = Vec::new();
+            for protocol in protocols {
+                list.push(protocol.len() as u8);
+                list.extend_from_slice(protocol);
+            }
+            let mut data = Vec::new();
+            data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+            data.extend_from_slice(&list);
+            ext.extend_from_slice(&0x0010u16.to_be_bytes());
+            ext.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            ext.extend_from_slice(&data);
+        }
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut handshake = Vec::new();
+        handshake.push(0x01);
+        handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn parses_sni_and_alpn() {
+        let record = client_hello(Some("archive.local"), Some(&[b"h2", b"http/1.1"]), 0);
+        assert_eq!(
+            parse_client_hello(&record),
+            Some(ClientHello {
+                server_name: Some("archive.local".to_string()),
+                alpn: Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_alpn_past_1024_bytes() {
+        let record = client_hello(Some("archive.local"), Some(&[b"h2"]), 1100);
+        assert!(record.len() > 1024);
+        assert_eq!(
+            parse_client_hello(&record).and_then(|h| h.alpn),
+            Some(vec![b"h2".to_vec()])
+        );
+    }
+
+    #[test]
+    fn missing_alpn_extension_is_an_empty_list() {
+        let record = client_hello(Some("archive.local"), None, 0);
+        assert_eq!(
+            parse_client_hello(&record),
+            Some(ClientHello {
+                server_name: Some("archive.local".to_string()),
+                alpn: Some(Vec::new()),
+            })
+        );
+    }
+
+    #[test]
+    fn truncated_alpn_keeps_sni() {
+        let record = client_hello(Some("archive.local"), Some(&[b"h2", b"http/1.1"]), 0);
+        let cut = &record[..record.len() - 1];
+        assert_eq!(
+            parse_client_hello(cut),
+            Some(ClientHello {
+                server_name: Some("archive.local".to_string()),
+                alpn: None,
+            })
+        );
+    }
+
+    #[test]
+    fn every_truncation_is_safe() {
+        let record = client_hello(Some("archive.local"), Some(&[b"h2", b"http/1.1"]), 0);
+        for len in 0..record.len() {
+            let _ = parse_client_hello(&record[..len]);
+        }
+    }
+
+    #[test]
+    fn upstream_alpn_follows_the_client() {
+        assert_eq!(upstream_alpn(None), AlpnOffer::Http1);
+        assert_eq!(upstream_alpn(Some(&[])), AlpnOffer::None);
+        assert_eq!(
+            upstream_alpn(Some(&[b"http/1.1".to_vec()])),
+            AlpnOffer::Http1
+        );
+        assert_eq!(upstream_alpn(Some(&[b"h2".to_vec()])), AlpnOffer::H2);
+        assert_eq!(
+            upstream_alpn(Some(&[b"h2".to_vec(), b"http/1.1".to_vec()])),
+            AlpnOffer::Http1ThenH2
+        );
+        assert_eq!(upstream_alpn(Some(&[b"spdy/3".to_vec()])), AlpnOffer::None);
+    }
+
+    #[test]
+    fn offers_http1_before_h2_only_when_the_client_has_both() {
+        assert_eq!(AlpnOffer::Http1ThenH2.attempts().len(), 2);
+        assert_eq!(AlpnOffer::Http1ThenH2.attempts()[0], &[HTTP1]);
+        assert_eq!(AlpnOffer::Http1ThenH2.attempts()[1], &[H2]);
+        assert_eq!(AlpnOffer::Http1.attempts(), &[HTTP1_ONLY]);
+        assert_eq!(AlpnOffer::H2.attempts(), &[H2_ONLY]);
+        assert_eq!(AlpnOffer::None.attempts(), &[EMPTY]);
+    }
+
+    #[tokio::test]
+    async fn a_three_byte_first_piece_does_not_lose_the_hello() {
+        tokio::time::pause();
+        let hello = client_hello(Some("archive.local"), Some(&[b"h2", b"http/1.1"]), 0);
+        let mut peek = script(&hello, vec![3, hello.len()]);
+        let mut buf = [0u8; CLIENT_HELLO_MAX];
+        let parsed = fill_client_hello(&mut buf, &mut peek).await;
+        assert_eq!(
+            parsed,
+            Some(ClientHello {
+                server_name: Some("archive.local".to_string()),
+                alpn: Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hello_that_never_completes_returns_within_the_budget() {
+        tokio::time::pause();
+        let hello = client_hello(Some("archive.local"), Some(&[b"h2", b"http/1.1"]), 0);
+        let mut peek = script(&hello, vec![3, hello.len() - 1]);
+        let mut buf = [0u8; CLIENT_HELLO_MAX];
+        let started = tokio::time::Instant::now();
+        let parsed = fill_client_hello(&mut buf, &mut peek).await;
+        assert_eq!(
+            parsed,
+            Some(ClientHello {
+                server_name: Some("archive.local".to_string()),
+                alpn: None,
+            })
+        );
+        assert!(started.elapsed() >= CLIENT_HELLO_WAIT);
+        assert!(
+            started.elapsed() < CLIENT_HELLO_WAIT * 2,
+            "the wait ran past the budget: {:?}",
+            started.elapsed()
+        );
     }
 }

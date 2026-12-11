@@ -111,6 +111,8 @@ pub async fn run_with_capture(
 ) -> Result<EngineHandle, HarpoonError> {
     #[cfg(feature = "tls")]
     {
+        // ring stays the provider: aws-lc-rs would add a C toolchain to every build.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 

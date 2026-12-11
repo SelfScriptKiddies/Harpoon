@@ -104,6 +104,7 @@ pub fn spawn_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_fast_forward(
     plan: FastForwardPlan,
     stats: Arc<RuleStats>,
@@ -159,6 +160,7 @@ fn spawn_fast_forward(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_linear(
     plan: LinearPlan,
     stats: Arc<RuleStats>,
@@ -246,6 +248,7 @@ fn spawn_linear(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_dag(
     plan: DagPlan,
     stats: Arc<RuleStats>,

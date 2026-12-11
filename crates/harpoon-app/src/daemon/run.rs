@@ -188,7 +188,7 @@ pub async fn apply_app_config(
         let s = state.read().await;
         s.engine_handle.as_ref()
             .map(|h| h.capture_manager().clone())
-            .unwrap_or_else(|| harpoon_core::capture::CaptureManager::new())
+            .unwrap_or_else(harpoon_core::capture::CaptureManager::new)
     };
 
     // Stop old engine
@@ -290,7 +290,7 @@ fn apply_nft_config(app_config: &AppConfig) -> Result<(bool, Option<u32>)> {
         nft_rules.push(nft::render::NftRule {
             protocol,
             match_dport: r.match_dport,
-            match_dst: match_dst,
+            match_dst,
             action,
             comment: r.comment.clone(),
         });
