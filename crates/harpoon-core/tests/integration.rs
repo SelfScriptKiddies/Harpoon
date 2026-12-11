@@ -2666,6 +2666,11 @@ async fn test_http2_response_filters_are_counted_and_reported() {
             stats.filter_matches, 1,
             "a response filter match must be counted for {action:?}"
         );
+        let expected_dropped = if action == FilterAction::Drop { 1 } else { 0 };
+        assert_eq!(
+            stats.dropped_packets, expected_dropped,
+            "a dropped response must count dropped_packets for {action:?}"
+        );
 
         let mut match_events = 0;
         let mut drop_events = 0;

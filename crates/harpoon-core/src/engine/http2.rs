@@ -601,6 +601,7 @@ async fn handle_stream(
         }
 
         if resp_action == FilterAction::Drop {
+            stats.dropped_packets.fetch_add(1, Ordering::Relaxed);
             let mut half = StreamCapture::new(
                 capture.as_ref(),
                 rule_name,
