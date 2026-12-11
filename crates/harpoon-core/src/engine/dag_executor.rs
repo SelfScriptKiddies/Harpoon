@@ -16,12 +16,13 @@ use crate::capture::CaptureManager;
 use crate::engine::filter::{apply_filters, CompiledFilter};
 use crate::error::HarpoonError;
 use crate::pipeline::compile::DagPlan;
-use crate::types::event::{Event, EventKind};
+use crate::types::event::Event;
 use crate::types::filter::{Direction, FilterAction};
 use crate::types::pipeline::NodeKind;
 use crate::types::stats::RuleStats;
 
 /// Run a TCP DAG pipeline.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_dag_tcp(
     plan: DagPlan,
     stats: Arc<RuleStats>,
@@ -111,10 +112,10 @@ async fn handle_dag_connection(
     client_stream: TcpStream,
     client_addr: std::net::SocketAddr,
     stages: &[crate::pipeline::compile::DagStage],
-    compiled_stages: &[Vec<CompiledFilter>],
+    _compiled_stages: &[Vec<CompiledFilter>],
     forward_addrs: &[Option<std::net::SocketAddr>],
     stats: &RuleStats,
-    event_tx: &broadcast::Sender<Event>,
+    _event_tx: &broadcast::Sender<Event>,
     _export_tx: &Option<mpsc::Sender<Event>>,
     cancel: &CancellationToken,
     buffer_size: usize,
@@ -252,7 +253,7 @@ fn process_dag_stages(
         match &stage.kind {
             NodeKind::Filter(_) => {
                 let (action, idx) = apply_filters(&compiled_stages[i], data, direction);
-                if let Some(_) = idx {
+                if idx.is_some() {
                     stats.filter_matches.fetch_add(1, Ordering::Relaxed);
                 }
                 if action == FilterAction::Drop || action == FilterAction::DropConnection {

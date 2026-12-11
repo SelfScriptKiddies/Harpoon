@@ -445,6 +445,7 @@ where
     copied
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_bidirectional<C, U>(
     client: C,
     upstream: U,

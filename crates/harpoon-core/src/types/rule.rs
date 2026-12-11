@@ -48,18 +48,13 @@ pub struct TlsConfig {
     pub upstream_trust: UpstreamTrust,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UdpSourceMode {
     /// Upstream sees Harpoon's IP (default, works without privileges)
+    #[default]
     Proxy,
     /// Upstream sees original client IP (requires CAP_NET_ADMIN + transparent-udp feature)
     Preserve,
-}
-
-impl Default for UdpSourceMode {
-    fn default() -> Self {
-        Self::Proxy
-    }
 }
 
 #[derive(Debug, Clone)]

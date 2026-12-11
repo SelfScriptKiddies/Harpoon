@@ -159,6 +159,7 @@ pub async fn run_tcp_pipeline(
 }
 
 /// Backward-compat wrapper: runs a Rule as a TCP pipeline.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_tcp_rule(
     rule: Rule,
     stats: Arc<RuleStats>,

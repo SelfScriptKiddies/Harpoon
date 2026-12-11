@@ -162,6 +162,7 @@ impl CaptureManager {
     }
 
     /// Record a packet with filter metadata.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_with_filter(
         &self,
         rule_name: &str,

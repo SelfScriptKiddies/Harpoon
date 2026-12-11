@@ -591,7 +591,7 @@ async fn test_http2_settings_arrives_raw() {
     tokio::spawn(async move {
         let (stream, _) = upstream_listener.accept().await.unwrap();
         let mut conn = h2::server::handshake(stream).await.expect("upstream handshake");
-        while let Some(_) = conn.accept().await {}
+        while conn.accept().await.is_some() {}
     });
 
     // Harpoon proxy
@@ -807,7 +807,7 @@ async fn test_http2_proxy_large_request_body() {
 
     // H2 client: send a 200KB request body in 16KB chunks (realistic framing)
     let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-    let (mut h2_client, h2_conn) = tokio::time::timeout(
+    let (h2_client, h2_conn) = tokio::time::timeout(
         Duration::from_secs(5),
         h2::client::handshake(tcp),
     )
@@ -914,7 +914,7 @@ async fn test_http2_proxy_large_response_body() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-    let (mut h2_client, h2_conn) = tokio::time::timeout(
+    let (h2_client, h2_conn) = tokio::time::timeout(
         Duration::from_secs(5),
         h2::client::handshake(tcp),
     )
@@ -1022,7 +1022,7 @@ async fn test_http2_proxy_upstream_never_reads_body() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-    let (mut h2_client, h2_conn) = tokio::time::timeout(
+    let (h2_client, h2_conn) = tokio::time::timeout(
         Duration::from_secs(5),
         h2::client::handshake(tcp),
     )

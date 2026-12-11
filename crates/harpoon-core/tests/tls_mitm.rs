@@ -169,7 +169,7 @@ async fn spawn_h2_server(identity: Identity, alpn: &[&[u8]]) -> SocketAddr {
 fn rule_with_tls(
     proxy: SocketAddr,
     upstream: SocketAddr,
-    ca_dir: &std::path::Path,
+    _ca_dir: &std::path::Path,
     tls: TlsConfig,
 ) -> Rule {
     Rule {
@@ -449,8 +449,7 @@ async fn mitm_accepts_a_self_signed_upstream_and_records_the_decrypted_traffic()
             .unwrap();
     let error = connect(proxy, pinning, &[])
         .await
-        .err()
-        .expect("pinning client must fail");
+        .expect_err("pinning client must fail");
     assert!(
         error.to_string().contains("invalid peer certificate"),
         "unexpected error: {error}"

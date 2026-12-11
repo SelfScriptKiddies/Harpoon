@@ -322,6 +322,8 @@ fn convert_rule(r: AppRule) -> Result<Rule> {
     })
 }
 
+// Unreferenced without the web feature.
+#[allow(dead_code)]
 pub fn convert_pipeline_public(p: AppPipeline) -> Result<pipe::Pipeline> {
     convert_pipeline(p)
 }
@@ -525,7 +527,7 @@ fn convert_filter(
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         bail!("hex string has odd length");
     }
     (0..s.len())
