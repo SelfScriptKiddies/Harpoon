@@ -35,6 +35,7 @@ http = { version = "1", optional = true }
 arc-swap = "1.9.2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 h2 = "0.4"
 http = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

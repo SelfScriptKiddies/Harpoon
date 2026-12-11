@@ -1,6 +1,7 @@
 #![cfg(feature = "tls")]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,14 +59,28 @@ async fn free_port() -> SocketAddr {
 
 /// HTTPS service that answers every request with 200 and the body PONG.
 async fn spawn_https_server(identity: Identity) -> SocketAddr {
+    spawn_https_server_with_alpn(identity, &[]).await.0
+}
+
+/// Like `spawn_https_server`, but reports how many TCP connections it has
+/// accepted so far.
+async fn spawn_https_server_with_alpn(
+    identity: Identity,
+    alpn: &[&[u8]],
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(server_config(&identity)));
+    let mut config = server_config(&identity);
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = connections.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 break;
             };
+            counted.fetch_add(1, Ordering::Relaxed);
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
@@ -83,14 +98,79 @@ async fn spawn_https_server(identity: Identity) -> SocketAddr {
             });
         }
     });
+    (addr, connections)
+}
+
+/// Plaintext HTTP service that answers every request with 200 and PONG.
+async fn spawn_http_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if tcp.read(&mut buf).await.is_err() {
+                    return;
+                }
+                let _ = tcp
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPONG",
+                    )
+                    .await;
+            });
+        }
+    });
     addr
 }
 
-fn mitm_rule(
+/// HTTP/2 service that answers every stream with 200 and the body H2PONG.
+#[cfg(feature = "http2")]
+async fn spawn_h2_server(identity: Identity, alpn: &[&[u8]]) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = server_config(&identity);
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut conn) = h2::server::handshake(tls).await else {
+                    return;
+                };
+                loop {
+                    match conn.accept().await {
+                        Some(Ok((_request, mut respond))) => {
+                            let response = http::Response::builder().status(200).body(()).unwrap();
+                            if let Ok(mut stream) = respond.send_response(response, false) {
+                                let _ =
+                                    stream.send_data(bytes::Bytes::from_static(b"H2PONG"), true);
+                            }
+                        }
+                        Some(Err(_)) => {}
+                        None => break,
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn rule_with_tls(
     proxy: SocketAddr,
     upstream: SocketAddr,
     ca_dir: &std::path::Path,
-    trust: UpstreamTrust,
+    tls: TlsConfig,
 ) -> Rule {
     Rule {
         name: RULE.into(),
@@ -99,20 +179,49 @@ fn mitm_rule(
         filters: vec![],
         duplicate: None,
         exporter: None,
-        tls: Some(TlsConfig {
-            mode: TlsMode::Mitm,
-            ca_cert_path: ca_dir.join("ca.pem"),
-            ca_key_path: ca_dir.join("ca-key.pem"),
-            upstream_trust: trust,
-        }),
+        tls: Some(tls),
         udp_source_mode: UdpSourceMode::Proxy,
         http2: false,
         idle_timeout_secs: 30,
     }
 }
 
+fn tls_config(ca_dir: &std::path::Path, mode: TlsMode, trust: UpstreamTrust) -> TlsConfig {
+    TlsConfig {
+        mode,
+        ca_cert_path: ca_dir.join("ca.pem"),
+        ca_key_path: ca_dir.join("ca-key.pem"),
+        upstream_trust: trust,
+    }
+}
+
+fn mitm_rule(
+    proxy: SocketAddr,
+    upstream: SocketAddr,
+    ca_dir: &std::path::Path,
+    trust: UpstreamTrust,
+) -> Rule {
+    rule_with_tls(
+        proxy,
+        upstream,
+        ca_dir,
+        tls_config(ca_dir, TlsMode::Mitm, trust),
+    )
+}
+
+fn terminate_rule(proxy: SocketAddr, upstream: SocketAddr, ca_dir: &std::path::Path) -> Rule {
+    rule_with_tls(
+        proxy,
+        upstream,
+        ca_dir,
+        tls_config(ca_dir, TlsMode::Terminate, UpstreamTrust::SystemRoots),
+    )
+}
+
 fn proxy_ca() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("harpoon-mitm-test-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("harpoon-mitm-test-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::default();
@@ -174,12 +283,12 @@ impl ServerCertVerifier for NoVerification {
     }
 }
 
-fn client_config(verifier: Arc<dyn ServerCertVerifier>, alpn: Option<&[u8]>) -> ClientConfig {
+fn client_config(verifier: Arc<dyn ServerCertVerifier>, alpn: &[&[u8]]) -> ClientConfig {
     let mut config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    config.alpn_protocols = alpn.map(|p| vec![p.to_vec()]).unwrap_or_default();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config
 }
 
@@ -191,13 +300,28 @@ fn clone_identity(identity: &Identity) -> Identity {
     )
 }
 
+// The engine binds its listener inside a spawned task: under load the bind
+// can land after the fixed start-up wait of a test.
+async fn open(proxy: SocketAddr) -> TcpStream {
+    for _ in 0..200 {
+        match TcpStream::connect(proxy).await {
+            Ok(tcp) => return tcp,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("connect to {proxy}: {e}"),
+        }
+    }
+    panic!("proxy at {proxy} did not start listening in time");
+}
+
 async fn connect(
     proxy: SocketAddr,
     verifier: Arc<dyn ServerCertVerifier>,
-    alpn: Option<&[u8]>,
+    alpn: &[&[u8]],
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, std::io::Error> {
     let connector = TlsConnector::from(Arc::new(client_config(verifier, alpn)));
-    let tcp = TcpStream::connect(proxy).await.unwrap();
+    let tcp = open(proxy).await;
     let name = ServerName::try_from(HOST.to_string()).unwrap();
     connector.connect(name, tcp).await
 }
@@ -216,6 +340,7 @@ async fn wait_until(mut pred: impl FnMut() -> bool) {
     panic!("condition not met in time");
 }
 
+#[cfg(feature = "http2")]
 async fn exchange(
     client: &mut h2::client::SendRequest<bytes::Bytes>,
     request: http::Request<()>,
@@ -264,9 +389,7 @@ async fn mitm_accepts_a_self_signed_upstream_and_records_the_decrypted_traffic()
     capture.start(RULE.into(), 1000, 65535, 60).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let mut tls = connect(proxy, Arc::new(NoVerification), None)
-        .await
-        .unwrap();
+    let mut tls = connect(proxy, Arc::new(NoVerification), &[]).await.unwrap();
     tls.write_all(format!("GET /flag?id=7 HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
         .await
         .unwrap();
@@ -324,7 +447,7 @@ async fn mitm_accepts_a_self_signed_upstream_and_records_the_decrypted_traffic()
         rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
             .build()
             .unwrap();
-    let error = connect(proxy, pinning, None)
+    let error = connect(proxy, pinning, &[])
         .await
         .err()
         .expect("pinning client must fail");
@@ -342,7 +465,8 @@ async fn mitm_accepts_a_self_signed_upstream_and_records_the_decrypted_traffic()
 #[tokio::test]
 async fn mitm_still_rejects_a_self_signed_upstream_without_opt_in() {
     install_crypto_provider();
-    let upstream = spawn_https_server(self_signed_identity()).await;
+    let (upstream, upstream_connections) =
+        spawn_https_server_with_alpn(self_signed_identity(), &[]).await;
     let ca_dir = proxy_ca();
     let proxy = free_port().await;
     let capture = CaptureManager::new();
@@ -360,7 +484,7 @@ async fn mitm_still_rejects_a_self_signed_upstream_without_opt_in() {
 
     // The client leg may fail during the handshake or right after it:
     // either way the service never answers.
-    let served = match connect(proxy, Arc::new(NoVerification), None).await {
+    let served = match connect(proxy, Arc::new(NoVerification), &[]).await {
         Err(_) => false,
         Ok(mut tls) => {
             tls.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
@@ -374,6 +498,15 @@ async fn mitm_still_rejects_a_self_signed_upstream_without_opt_in() {
     assert!(
         !served,
         "the request reached a self-signed upstream through the proxy"
+    );
+
+    // A certificate error is not the alert, so there is no second attempt.
+    wait_until(|| upstream_connections.load(Ordering::Relaxed) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        upstream_connections.load(Ordering::Relaxed),
+        1,
+        "the upstream saw a retry after a non-alert handshake error"
     );
 
     handle.stop();
@@ -454,7 +587,7 @@ async fn mitm_proxies_http2_over_tls_and_records_headers() {
     capture.start(RULE.into(), 1000, 65535, 60).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let tls = connect(proxy, Arc::new(NoVerification), Some(b"h2"))
+    let tls = connect(proxy, Arc::new(NoVerification), &[b"h2"])
         .await
         .unwrap();
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
@@ -492,6 +625,264 @@ async fn mitm_proxies_http2_over_tls_and_records_headers() {
         s2c.iter().any(|p| contains(p, b"HTTP/2 200")) && s2c.iter().any(|p| contains(p, b"H2PONG"))
     })
     .await;
+
+    handle.stop();
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+/// A service that prefers h2 must still serve an HTTP/1.1-only client.
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn mitm_serves_an_http1_only_client_when_the_upstream_prefers_h2() {
+    install_crypto_provider();
+    let identity = self_signed_identity();
+    let upstream = spawn_https_server_with_alpn(clone_identity(&identity), &[b"h2", b"http/1.1"])
+        .await
+        .0;
+    let ca_dir = proxy_ca();
+    let proxy = free_port().await;
+    let capture = CaptureManager::new();
+    let config = CoreConfig {
+        rules: vec![mitm_rule(
+            proxy,
+            upstream,
+            &ca_dir,
+            UpstreamTrust::AnyCertificate,
+        )],
+        ..CoreConfig::default()
+    };
+    let handle = run_with_capture(config, capture.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut tls = connect(proxy, Arc::new(NoVerification), &[b"http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(b"http/1.1".as_slice())
+    );
+    tls.write_all(format!("GET /only-http1 HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut response))
+        .await
+        .expect("no EOF after the response")
+        .expect("read error");
+    assert!(
+        response.ends_with(b"PONG"),
+        "{:?}",
+        String::from_utf8_lossy(&response)
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+/// A browser-like client offers both; HTTP/1.1 goes upstream and is captured.
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn mitm_offers_http1_to_a_client_that_also_speaks_h2() {
+    install_crypto_provider();
+    let identity = self_signed_identity();
+    let upstream = spawn_https_server_with_alpn(clone_identity(&identity), &[b"h2", b"http/1.1"])
+        .await
+        .0;
+    let ca_dir = proxy_ca();
+    let proxy = free_port().await;
+    let capture = CaptureManager::new();
+    let config = CoreConfig {
+        rules: vec![mitm_rule(
+            proxy,
+            upstream,
+            &ca_dir,
+            UpstreamTrust::AnyCertificate,
+        )],
+        ..CoreConfig::default()
+    };
+    let handle = run_with_capture(config, capture.clone()).await.unwrap();
+    capture.start(RULE.into(), 1000, 65535, 60).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut tls = connect(proxy, Arc::new(NoVerification), &[b"h2", b"http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(b"http/1.1".as_slice())
+    );
+    tls.write_all(format!("GET /browser HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut response))
+        .await
+        .expect("no EOF after the response")
+        .expect("read error");
+    assert!(
+        response.ends_with(b"PONG"),
+        "{:?}",
+        String::from_utf8_lossy(&response)
+    );
+
+    wait_until(|| {
+        let c2s = packets(&capture, PacketDirection::ClientToServer);
+        c2s.iter().any(|p| contains(p, b"GET /browser"))
+    })
+    .await;
+    wait_until(|| {
+        let s2c = packets(&capture, PacketDirection::ServerToClient);
+        s2c.iter().any(|p| contains(p, b"PONG"))
+    })
+    .await;
+
+    handle.stop();
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+/// A service that speaks only h2 gets a second attempt after the alert.
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn mitm_falls_back_to_h2_against_an_h2_only_upstream() {
+    install_crypto_provider();
+    let identity = self_signed_identity();
+    let upstream = spawn_h2_server(clone_identity(&identity), &[b"h2"]).await;
+    let ca_dir = proxy_ca();
+    let proxy = free_port().await;
+    let capture = CaptureManager::new();
+    let config = CoreConfig {
+        rules: vec![mitm_rule(
+            proxy,
+            upstream,
+            &ca_dir,
+            UpstreamTrust::AnyCertificate,
+        )],
+        ..CoreConfig::default()
+    };
+    let handle = run_with_capture(config, capture.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let tls = connect(proxy, Arc::new(NoVerification), &[b"h2", b"http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+    let (mut client, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let request = http::Request::builder()
+        .uri(format!("https://{HOST}/fallback"))
+        .body(())
+        .unwrap();
+    assert_eq!(exchange(&mut client, request).await, b"H2PONG");
+
+    handle.stop();
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+/// A protocol neither side ends up using must not break the handshake.
+#[tokio::test]
+async fn mitm_passes_a_client_that_offers_an_unknown_protocol() {
+    install_crypto_provider();
+    let identity = self_signed_identity();
+    let upstream = spawn_https_server_with_alpn(clone_identity(&identity), &[b"h2", b"http/1.1"])
+        .await
+        .0;
+    let ca_dir = proxy_ca();
+    let proxy = free_port().await;
+    let capture = CaptureManager::new();
+    let config = CoreConfig {
+        rules: vec![mitm_rule(
+            proxy,
+            upstream,
+            &ca_dir,
+            UpstreamTrust::AnyCertificate,
+        )],
+        ..CoreConfig::default()
+    };
+    let handle = run_with_capture(config, capture.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut tls = connect(proxy, Arc::new(NoVerification), &[b"spdy/3"])
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+    tls.write_all(format!("GET /spdy HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut response))
+        .await
+        .expect("no EOF after the response")
+        .expect("read error");
+    assert!(
+        response.ends_with(b"PONG"),
+        "{:?}",
+        String::from_utf8_lossy(&response)
+    );
+
+    handle.stop();
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&ca_dir);
+}
+
+/// Terminate mode presents the client a certificate for the SNI of the
+/// peeked hello and forwards plaintext to the upstream.
+#[tokio::test]
+async fn terminate_presents_a_certificate_for_the_peeked_sni() {
+    install_crypto_provider();
+    let upstream = spawn_http_server().await;
+    let ca_dir = proxy_ca();
+    let proxy = free_port().await;
+    let config = CoreConfig {
+        rules: vec![terminate_rule(proxy, upstream, &ca_dir)],
+        ..CoreConfig::default()
+    };
+    let handle = run_with_capture(config, CaptureManager::new())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut tls = connect(proxy, Arc::new(NoVerification), &[]).await.unwrap();
+    tls.write_all(format!("GET /plain HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut response))
+        .await
+        .expect("no EOF after the response")
+        .expect("read error");
+    assert!(
+        response.ends_with(b"PONG"),
+        "{:?}",
+        String::from_utf8_lossy(&response)
+    );
+
+    // The presented leaf is named after the SNI the client sent.
+    let presented = tls.get_ref().1.peer_certificates().unwrap();
+    let leaf = x509_parser::parse_x509_certificate(&presented[0])
+        .unwrap()
+        .1;
+    assert!(
+        leaf.subject().to_string().contains("CN=archive.local"),
+        "unexpected subject: {}",
+        leaf.subject()
+    );
+    let sans = leaf.subject_alternative_name().unwrap().unwrap();
+    let dns: Vec<_> = sans
+        .value
+        .general_names
+        .iter()
+        .filter_map(|n| match n {
+            x509_parser::extensions::GeneralName::DNSName(d) => Some(*d),
+            _ => None,
+        })
+        .collect();
+    assert!(dns.contains(&"archive.local"), "{dns:?}");
 
     handle.stop();
     handle.shutdown().await;

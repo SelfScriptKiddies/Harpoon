@@ -250,3 +250,15 @@ pub struct CaptureSessionInfo {
     pub elapsed_secs: u64,
     pub timeout_secs: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_limit_of_an_expired_session_is_none() {
+        let capture = CaptureManager::new();
+        capture.start("expired".into(), 100, 65535, 0).unwrap();
+        assert_eq!(capture.record_limit("expired"), None);
+    }
+}
