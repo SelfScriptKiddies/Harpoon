@@ -1,187 +1,240 @@
 # Harpoon
 
-MITM/traffic-analysis proxy for Linux, written in Rust.
+Harpoon is a TCP and UDP proxy for Linux. Forward traffic to a service,
+filter payloads and check per-rule counters in the CLI or web dashboard.
 
-Harpoon intercepts, redirects, duplicates and filters TCP/UDP traffic. It works as a standalone userspace proxy and optionally integrates with `nftables` for transparent interception.
+[Quick start](#quick-start) | [Configuration](#configuration) | [Build](#build-from-source) | [systemd](docs/install.md)
 
-## Features
+In this demo, Harpoon forwards `GET /health` from port 18770 to 18771.
+The client gets `ok`. The dashboard shows one filter hit and zero drops.
 
-- **TCP proxy** — forward, duplicate, filter, TLS MITM
-- **UDP relay** — session table with idle timeouts, datagram boundary preservation
-- **Payload filters** — substring, binary pattern, regex (feature-gated)
-- **Traffic duplication** — mirror to a secondary endpoint
-- **TLS MITM** — terminate, re-encrypt, access plaintext for filters (feature-gated)
-- **nftables integration** — REDIRECT, DNAT, TPROXY via subprocess `nft`
-- **Transparent UDP source-preserving** — upstream sees original client IP (feature-gated)
-- **Export** — events/data to Unix domain socket or TCP framed endpoint
-- **Control plane** — Unix domain socket, CLI commands, hot config reload
-- **Web UI** — dashboard with stats, rules, events (feature-gated)
-- **Daemon mode** — background daemonization, PID file, signal handling
-- **Library + binary** — `harpoon-core` embeddable in other Rust projects
+![Harpoon Overview showing the demo TCP rule, 85 bytes in, 202 bytes out, one filter hit and no drops](docs/assets/harpoon-overview.png)
 
-## Architecture
+## Quick start
 
-```
-harpoon/
-  crates/
-    harpoon-core/    # Library — engine, types, filters, exporters
-    harpoon-app/     # Binary — CLI, config, daemon, nft, web UI
-```
+Start in an empty directory on x86-64 Linux. Use one Bash session with
+`curl`, `sha256sum` and Python 3.7 or later. Ports 18770 to 18772 must
+be free on loopback. You can run the demo without root or firewall changes.
 
-`harpoon-core` accepts a strictly typed `CoreConfig` and knows nothing about CLI, TOML, or web frameworks. `harpoon-app` handles all user-facing concerns and converts `AppConfig` → `CoreConfig`.
+### Download and verify
 
-## Quick Start
+The [v1.0.1 release](https://github.com/SelfScriptKiddies/Harpoon/releases/tag/v1.0.1)
+includes a static binary with the dashboard built in. Use it for this
+local test only. If the process runs out of file descriptors, this version
+can [fill the system log](#troubleshooting).
 
 ```bash
-# Build
-cargo build --release
-
-# Run with config
-./target/release/harpoon run -c config.toml
-
-# Run as daemon
-./target/release/harpoon run -c config.toml -d
-
-# Check status
-./target/release/harpoon status
-
-# View stats
-./target/release/harpoon stats
-
-# List rules
-./target/release/harpoon rules
-
-# View recent events
-./target/release/harpoon events
-
-# Reload config without restart
-./target/release/harpoon reload
-
-# Stop daemon
-./target/release/harpoon stop
+host=https://github.com
+repo=$host/SelfScriptKiddies/Harpoon
+tag=$repo/releases/download/v1.0.1
+sha=72cff8e203a744b4a17fc442d69ed24f\
+dbcdd5f7512a4c8981539f95751fdc0a
+curl -fsSL -o harpoon \
+  "$tag/harpoon-full-static" &&
+  echo "$sha  harpoon" | sha256sum -c &&
+  chmod +x harpoon
 ```
+
+Continue only if the checksum reports `harpoon: OK`.
+
+### Configure a local rule
+
+Save this as `demo.toml`. Harpoon listens on port 18770 and forwards to
+a local HTTP server on 18771. The filter counts matching client data
+and lets it through.
+
+```toml
+[global]
+web_bind = "127.0.0.1:18772"
+
+[[rules]]
+name = "demo"
+protocol = "tcp"
+listen = "127.0.0.1:18770"
+target = "127.0.0.1:18771"
+
+[[rules.filters]]
+kind = "substr"
+pattern = "GET /health"
+direction = "c2s"
+action = "pass"
+```
+
+### Start both processes
+
+```bash
+mkdir www
+printf 'ok\n' > www/health
+python3 -m http.server 18771 \
+  --bind 127.0.0.1 --directory www &
+upstream=$!
+./harpoon run -c demo.toml \
+  --socket demo.sock \
+  --pid-file demo.pid &
+proxy=$!
+```
+
+Wait for `control socket listening`. Keep this terminal open for the
+generated dashboard password and the commands below. Once the Python
+server is listening, send the request through the proxy.
+
+### Send a request
+
+```bash
+curl --noproxy '*' -fsS \
+  http://127.0.0.1:18770/health
+./harpoon --socket demo.sock stats
+```
+
+Expect `ok` followed by counters like these. Byte and packet counts
+vary with the HTTP client and server.
+
+```text
+--- demo ---
+  bytes  c->s: 85
+  bytes  s->c: 202
+  pkts   c->s: 1
+  pkts   s->c: 2
+  tcp conns:   0
+  udp sess:    0
+  dropped:     0
+  filter hits: 1
+```
+
+### Web UI
+
+Open [the local dashboard](http://127.0.0.1:18772/) and sign in as
+`admin` with the password Harpoon printed to standard error. In
+**Overview**, find `demo` under **Rules**. Repeat the request and
+watch **Filter Hits** increase to 2 on the next refresh. **View Events**
+shows the matching `filter_match` event.
+
+To see the same events from the CLI, run
+`./harpoon --socket demo.sock events --count 6`. For scripts,
+[authenticate with the API](docs/config.md#authentication) and use
+the bearer token with `GET /api/stats`.
 
 ## Configuration
 
-TOML config file. See [docs/config.md](docs/config.md) for the full reference.
+Harpoon loads `config.toml` from the working directory unless you pass
+`run -c PATH`. Each `[[rules]]` entry needs a unique `name`, a
+`protocol` (`tcp` or `udp`), and numeric `listen` and `target` addresses
+with ports. Omit `web_bind` to leave the dashboard off.
 
-Minimal example:
+### Try a different port (optional)
 
-```toml
-[global]
-buffer_size = 8192
-
-[[rules]]
-name = "web-proxy"
-protocol = "tcp"
-listen = "0.0.0.0:8080"
-target = "10.0.0.1:80"
-
-[[rules]]
-name = "dns-relay"
-protocol = "udp"
-listen = "0.0.0.0:5353"
-target = "8.8.8.8:53"
-idle_timeout_secs = 30
-```
-
-## Web UI
-
-Harpoon includes a built-in web dashboard. It requires the `web` feature at build time.
-
-**1. Build with the `web` feature:**
+While the demo runs, change `listen` to `"127.0.0.1:18773"` in
+`demo.toml` if that port is free. Reloading replaces the engine and
+can interrupt active connections. Changes to the dashboard address
+or password require a restart.
 
 ```bash
+./harpoon --socket demo.sock reload
+```
+
+After `config reloaded successfully`, check the new address and repeat
+the request.
+
+```bash
+./harpoon --socket demo.sock rules
+curl --noproxy '*' -fsS \
+  http://127.0.0.1:18773/health
+```
+
+### Stop the demo
+
+```bash
+./harpoon --socket demo.sock stop
+kill "$upstream"
+```
+
+## Features
+
+| Task | Setting or guide |
+| --- | --- |
+| Relay UDP datagrams | Set `protocol = "udp"` and tune `idle_timeout_secs` for inactive sessions. |
+| Mirror client traffic | Set `duplicate` to a second endpoint in the rule. |
+| Match text or binary data | Use [filters](docs/config.md#filters) with `substr`, `bsubstr` or `regex`. |
+| Export rule events | Configure a [Unix socket or framed TCP exporter](docs/config.md#exporter). |
+| Inspect TLS in a test environment | Follow the [TLS configuration](docs/config.md#tls-mitm) for clients you control. |
+| Route traffic with Linux firewall rules | See [nftables integration](docs/nftables.md) for privileges and routing. |
+
+Ordinary TCP filters run on chunks of bytes. A match can span two
+reads and go undetected. UDP filters see individual datagrams.
+
+## Troubleshooting
+
+- If the CLI cannot connect, run `./harpoon --socket demo.sock status`
+  from the demo directory. Without `--socket` the CLI looks for
+  `/tmp/harpoon.sock`.
+- If the request fails, try the [upstream health check](http://127.0.0.1:18771/health)
+  directly. If it returns `ok`, check the proxy port with
+  `./harpoon --socket demo.sock rules` and check startup logs for a
+  bind error. Choose a free `listen` port and retry through Harpoon.
+- If the dashboard is unavailable, check for `web UI listening` in the
+  startup log. Use a build with `web` enabled, set `web_bind` under
+  `[global]` and restart.
+- Repeated `os error 24` messages mean the process has exhausted its file
+  descriptors. If the control socket cannot accept `stop`, use
+  `kill -INT "$proxy"` in the same shell while the demo is running.
+  Check the file limit and open sockets before restarting.
+
+## Build from source
+
+From the repository root on Linux, use stable Rust and Cargo. The
+default build includes the CLI, TCP and UDP forwarding, and basic
+filters.
+
+```bash
+cargo build --release
+./target/release/harpoon --help
+```
+
+### Optional features
+
+For a fresh dashboard build, use Node.js 22 and npm to build the Svelte
+assets before compiling the binary. The build script replaces the
+embedded web assets in the checkout.
+
+```bash
+(cd crates/harpoon-web && npm ci)
+./scripts/build-web-local.sh
 cargo build --release --features web
 ```
 
-**2. Add `web_bind` to your config:**
+Combine Cargo features with commas, or use `--all-features` for the
+full source build. Have a C toolchain and CMake available for the
+native TLS dependencies.
 
-```toml
-[global]
-web_bind = "127.0.0.1:8888"
-# web_password = "my-secret"   # optional, auto-generated if omitted
-```
+| Feature | Adds |
+| --- | --- |
+| `web` | Embedded dashboard and HTTP API |
+| `tls` | TLS termination and re-encryption |
+| `http2` | HTTP/2 stream processing |
+| `regex-filter` | Regular expression filters |
+| `transparent-udp` | UDP source address preservation with `CAP_NET_ADMIN` and matching routes |
 
-**3. Start harpoon:**
-
-```bash
-./target/release/harpoon run -c config.toml
-```
-
-If `web_password` is not set, a random password is generated and printed to the log:
-
-```
-INFO harpoon: Web UI credentials — login: admin, password: 3a7f1b2c9e4d8f01
-```
-
-**4. Open in browser and log in:**
-
-```
-http://127.0.0.1:8888
-```
-
-Login: `admin`, password: from config or auto-generated.
-
-**Pages:**
-- **Overview** — daemon status, traffic summary cards, rules table, per-rule stats, recent events
-- **Rules** — rule list with click-to-inspect detail panel (stats, config, filters)
-- **Sessions** — active TCP connections and UDP sessions per rule
-- **Events** — live event stream with pause/resume and clear
-- **Config** — loaded config path, effective rules, reload button
-- **System** — version, uptime, active features
-
-**REST API** (requires `Authorization: Bearer <token>` header):
-- `POST /api/auth/login` — get session token
-- `GET /api/status` — daemon status
-- `GET /api/stats` — per-rule traffic stats
-- `GET /api/rules` — active rule list
-- `GET /api/events` — recent events (last 200)
-- `POST /api/reload` — reload config
-- `POST /api/stop` — shutdown daemon
-
-Bind to `127.0.0.1` for security. Use `0.0.0.0` only behind a firewall. To reach the dashboard from another machine, put nginx in front of it: see [Installation with systemd and nginx](docs/install.md).
-
-## Optional Features
-
-Build with features for additional capabilities:
-
-```bash
-# TLS MITM support
-cargo build --release --features tls
-
-# Regex payload filters
-cargo build --release --features regex-filter
-
-# Web UI dashboard
-cargo build --release --features web
-
-# Transparent UDP source-preserving (requires CAP_NET_ADMIN)
-cargo build --release --features transparent-udp
-
-# All features
-cargo build --release --features "tls,regex-filter,web,transparent-udp"
-```
-
-## Documentation
-
-- [Installation with systemd and nginx](docs/install.md): install as a systemd service and publish the Web UI through nginx over HTTPS
-- [Configuration Reference](docs/config.md) — all TOML settings, filters, TLS, nftables, web UI
-- [Architecture Overview](docs/architecture.md) — crate structure, design decisions, feature flags
-- [nftables Integration](docs/nftables.md) — REDIRECT, DNAT, TPROXY setup
-- [Example Config](docs/example-config.toml) — annotated config with all options
-
-## Testing
+### Testing
 
 ```bash
 cargo test
+cargo clippy -- -D warnings
+cargo test --workspace --all-features
 ```
 
-## Requirements
+## Architecture
 
-- Linux (nftables features require `nft` command)
-- Rust 1.75+
-- `CAP_NET_ADMIN` for transparent UDP source-preserving mode
+[harpoon-app](crates/harpoon-app) reads TOML, runs the daemon and
+handles CLI commands over a Unix socket. [harpoon-core](crates/harpoon-core)
+runs the forwarding engine and can be embedded in a Rust application.
+[harpoon-web](crates/harpoon-web) is the Svelte dashboard.
+
+## Documentation
+
+- [Configuration reference](docs/config.md) and [example TOML](docs/example-config.toml)
+- [Installation with systemd and nginx](docs/install.md)
+- [Engine and control plane](docs/architecture.md)
+- [Report an issue](https://github.com/SelfScriptKiddies/Harpoon/issues)
 
 ## License
 
