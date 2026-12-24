@@ -13,6 +13,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::capture::CaptureManager;
+use crate::engine::accept::{warn_tcp, AcceptBackoff, TcpAdmission};
 use crate::engine::filter::{apply_filters, CompiledFilter};
 use crate::error::HarpoonError;
 use crate::pipeline::compile::DagPlan;
@@ -66,14 +67,17 @@ pub async fn run_dag_tcp(
         }
     }).collect();
 
+    let mut admission = TcpAdmission::new(false)?;
+    let mut retry = AcceptBackoff::tcp(&name, &stats);
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (client_stream, client_addr) = match result {
-                    Ok(v) => v,
-                    Err(e) => { tracing::warn!(error = %e, "dag tcp accept error"); continue; }
+            (client_stream, client_addr) = retry.accept(
+                || listener.accept(),
+                |e| warn_tcp(&name, &stats, e, "dag tcp accept error"),
+            ) => {
+                let Some(permit) = admission.admit(&name, &stats) else {
+                    continue;
                 };
-
                 let _ = client_stream.set_nodelay(tcp_nodelay);
                 stats.active_tcp_connections.fetch_add(1, Ordering::Relaxed);
 
@@ -88,6 +92,7 @@ pub async fn run_dag_tcp(
                 let capture = capture.clone();
 
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_dag_connection(
                         client_stream, client_addr, &stages, &compiled_stages,
                         &forward_addrs, &stats, &event_tx, &export_tx,

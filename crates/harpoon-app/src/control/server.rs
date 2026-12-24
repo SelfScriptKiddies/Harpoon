@@ -7,6 +7,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use harpoon_core::engine::accept::AcceptBackoff;
 use harpoon_core::types::event::{Event, EventKind};
 use harpoon_core::EngineHandle;
 
@@ -50,17 +51,13 @@ pub async fn run_control_server(
         });
     }
 
+    let mut retry = AcceptBackoff::default();
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (stream, _) = match result {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "control accept error");
-                        continue;
-                    }
-                };
-
+            (stream, _) = retry.accept(
+                || listener.accept(),
+                |e| tracing::warn!(error = %e, "control accept error"),
+            ) => {
                 let state = state.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_client(stream, state).await {
