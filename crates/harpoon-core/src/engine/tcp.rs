@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::executor::TcpParams;
+use crate::engine::accept::{warn_tcp, AcceptBackoff};
 use crate::engine::filter::{apply_filters, CompiledFilter, FilterView};
 use crate::error::HarpoonError;
 use crate::types::event::{Event, EventKind};
@@ -59,17 +60,13 @@ pub async fn run_tcp_pipeline(
     #[cfg(feature = "tls")]
     let tls_trust_upstream = params.tls_trust_upstream;
 
+    let mut retry = AcceptBackoff::tcp(&name, &stats);
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (client_stream, client_addr) = match result {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "tcp accept error");
-                        continue;
-                    }
-                };
-
+            (client_stream, client_addr) = retry.accept(
+                || listener.accept(),
+                |e| warn_tcp(&name, &stats, e, "tcp accept error"),
+            ) => {
                 let _ = client_stream.set_nodelay(tcp_nodelay);
 
                 stats.active_tcp_connections.fetch_add(1, Ordering::Relaxed);

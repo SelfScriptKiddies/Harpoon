@@ -73,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
                         println!("  pkts   c->s: {}", s.packets_client_to_server);
                         println!("  pkts   s->c: {}", s.packets_server_to_client);
                         println!("  tcp conns:   {}", s.active_tcp_connections);
+                        println!("  accept errs: {}", s.tcp_accept_errors);
                         println!("  udp sess:    {}", s.active_udp_sessions);
                         println!("  dropped:     {}", s.dropped_packets);
                         println!("  filter hits: {}", s.filter_matches);
