@@ -40,6 +40,8 @@ pub struct RuleStatsInfo {
     pub active_tcp_connections: u64,
     #[serde(default)]
     pub tcp_accept_errors: u64,
+    #[serde(default)]
+    pub tcp_rejected: u64,
     pub active_udp_sessions: u64,
     pub dropped_packets: u64,
     pub filter_matches: u64,
@@ -74,6 +76,7 @@ impl From<harpoon_core::types::stats::RuleStatsSnapshot> for RuleStatsInfo {
             packets_server_to_client: s.packets_server_to_client,
             active_tcp_connections: s.active_tcp_connections,
             tcp_accept_errors: s.tcp_accept_errors,
+            tcp_rejected: s.tcp_rejected,
             active_udp_sessions: s.active_udp_sessions,
             dropped_packets: s.dropped_packets,
             filter_matches: s.filter_matches,

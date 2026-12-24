@@ -6,8 +6,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::engine::accept::{warn_tcp, AcceptBackoff, TcpAdmission};
 use crate::engine::executor::TcpParams;
-use crate::engine::accept::{warn_tcp, AcceptBackoff};
 use crate::engine::filter::{apply_filters, CompiledFilter, FilterView};
 use crate::error::HarpoonError;
 use crate::types::event::{Event, EventKind};
@@ -39,9 +39,6 @@ pub async fn run_tcp_pipeline(
         EventKind::RuleActivated { rule: params.name.clone() },
     ).await;
 
-    let max_connections: usize = 10_000;
-    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
-
     let target_addr = params.target_addr;
     let name = Arc::new(params.name);
     let dup_endpoint = params.duplicate_addr;
@@ -60,6 +57,7 @@ pub async fn run_tcp_pipeline(
     #[cfg(feature = "tls")]
     let tls_trust_upstream = params.tls_trust_upstream;
 
+    let mut admission = TcpAdmission::new(dup_endpoint.is_some())?;
     let mut retry = AcceptBackoff::tcp(&name, &stats);
     loop {
         tokio::select! {
@@ -67,21 +65,15 @@ pub async fn run_tcp_pipeline(
                 || listener.accept(),
                 |e| warn_tcp(&name, &stats, e, "tcp accept error"),
             ) => {
+                let Some(permit) = admission.admit(&name, &stats) else {
+                    continue;
+                };
                 let _ = client_stream.set_nodelay(tcp_nodelay);
 
                 stats.active_tcp_connections.fetch_add(1, Ordering::Relaxed);
                 emit_event(&event_tx, &export_tx, &stats, EventKind::TcpConnectionOpened {
                     rule: name.to_string(), client: client_addr,
                 }).await;
-
-                let permit = match conn_semaphore.clone().try_acquire_owned() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        tracing::warn!(pipeline = %name, "max connections reached, rejecting");
-                        drop(client_stream);
-                        continue;
-                    }
-                };
 
                 let stats = stats.clone();
                 let filters = filters.clone();

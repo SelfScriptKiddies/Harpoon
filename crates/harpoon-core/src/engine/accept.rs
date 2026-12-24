@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::io;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{sleep, Duration, Instant};
 
 use crate::types::stats::RuleStats;
@@ -98,6 +100,55 @@ pub(super) fn warn_tcp(name: &str, stats: &RuleStats, error: &io::Error, message
     );
 }
 
+pub(super) struct TcpAdmission {
+    budget: &'static Semaphore,
+    cost: u32,
+    warnings: WarningLimit,
+}
+
+impl TcpAdmission {
+    pub fn new(duplicate: bool) -> io::Result<Self> {
+        // Listeners and draining connections share one process descriptor table.
+        static BUDGET: OnceLock<Semaphore> = OnceLock::new();
+        let limit = nofile()?;
+        let budget = BUDGET.get_or_init(|| {
+            let free = limit.saturating_sub(open_fds().unwrap_or(0) as usize);
+            let reserve = (limit / 8).max(16).min(free / 2);
+            let available = (free - reserve).min(Semaphore::MAX_PERMITS);
+            tracing::info!(
+                nofile = limit,
+                tcp_fd_budget = available,
+                "TCP descriptor budget"
+            );
+            Semaphore::new(available)
+        });
+        Ok(Self {
+            budget,
+            cost: if duplicate { 3 } else { 2 },
+            warnings: WarningLimit::default(),
+        })
+    }
+
+    pub fn admit(&mut self, name: &str, stats: &RuleStats) -> Option<SemaphorePermit<'static>> {
+        let active = stats.active_tcp_connections.load(Ordering::Relaxed);
+        if active < 10_000 {
+            if let Ok(permit) = self.budget.try_acquire_many(self.cost) {
+                return Some(permit);
+            }
+        }
+        let rejected = stats.tcp_rejected.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.warnings.allow() {
+            tracing::warn!(
+                pipeline = name,
+                active,
+                rejected,
+                "max connections reached, rejecting"
+            );
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +157,24 @@ mod tests {
 
     fn exhausted() -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::EMFILE))
+    }
+
+    #[test]
+    fn listeners_share_fd_budget_and_release_it_on_close() {
+        let mut plain = TcpAdmission::new(false).unwrap();
+        let mut duplicate = TcpAdmission::new(true).unwrap();
+        let remaining = plain.budget.available_permits() - 4;
+        let _busy = plain
+            .budget
+            .try_acquire_many(remaining.try_into().unwrap())
+            .unwrap();
+        let stats = RuleStats::default();
+        let permit = duplicate.admit("duplicate", &stats).unwrap();
+        assert!(plain.admit("plain", &stats).is_none());
+        assert_eq!(stats.snapshot("plain".into()).tcp_rejected, 1);
+        drop(permit);
+        let _first = plain.admit("plain", &stats).unwrap();
+        let _second = plain.admit("plain", &stats).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
