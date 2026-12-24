@@ -18,24 +18,22 @@ be free on loopback. You can run the demo without root or firewall changes.
 
 ### Download and verify
 
-The [v1.0.1 release](https://github.com/SelfScriptKiddies/Harpoon/releases/tag/v1.0.1)
-includes a static binary with the dashboard built in. Use it for this
-local test only. If the process runs out of file descriptors, this version
-can [fill the system log](#troubleshooting).
+The [v1.1.0 release](https://github.com/SelfScriptKiddies/Harpoon/releases/tag/v1.1.0)
+includes a static binary with the dashboard built in. The commands below
+check it against the release's SHA-256 manifest before making it executable.
 
 ```bash
 host=https://github.com
 repo=$host/SelfScriptKiddies/Harpoon
-tag=$repo/releases/download/v1.0.1
-sha=72cff8e203a744b4a17fc442d69ed24f\
-dbcdd5f7512a4c8981539f95751fdc0a
-curl -fsSL -o harpoon \
-  "$tag/harpoon-full-static" &&
-  echo "$sha  harpoon" | sha256sum -c &&
+tag=$repo/releases/download/v1.1.0
+curl -fsSLO "$tag/harpoon-full-static" &&
+  curl -fsSLO "$tag/SHA256SUMS" &&
+  sha256sum -c --ignore-missing SHA256SUMS &&
+  mv harpoon-full-static harpoon &&
   chmod +x harpoon
 ```
 
-Continue only if the checksum reports `harpoon: OK`.
+Continue only if the checksum reports `harpoon-full-static: OK`.
 
 ### Configure a local rule
 
@@ -96,6 +94,8 @@ vary with the HTTP client and server.
   pkts   c->s: 1
   pkts   s->c: 2
   tcp conns:   0
+  accept errs: 0
+  rejected:    0
   udp sess:    0
   dropped:     0
   filter hits: 1

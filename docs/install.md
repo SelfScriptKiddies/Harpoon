@@ -29,8 +29,8 @@ harpoon --help
 Install the file only when `sha256sum` answers `/tmp/harpoon: OK`.
 
 - Do not take `harpoon-minimal` from the same release. It has no Web UI, and the nginx site in Step 6 would have nothing to forward to.
-- On an `arm64` host, take `harpoon-full` out of `harpoon-linux-arm64.tar.gz` of the same release. That binary is static too, but without transparent UDP.
-- To pin a version, replace `latest/download` in the URL with `download/v1.0.1`.
+- On an `arm64` host, use `harpoon-full` from `harpoon-linux-arm64.tar.gz`. Starting with v1.1.0, both architectures ship the same feature sets.
+- To pin v1.1.0, use `download/v1.1.0` in the binary URL and `releases/tags/v1.1.0` in the API URL.
 - To build the binary yourself, see [Building from source](#building-from-source).
 
 ## Step 2: Create the service user
@@ -247,7 +247,7 @@ make static-full
 sudo install -m 755 dist/harpoon-full-static /usr/local/bin/harpoon
 ```
 
-`make static-full` builds the dashboard, embeds it in the binary and writes `dist/harpoon-full-static`, statically linked with the same features as the release binary. You can build it on a workstation and copy it to the server. `make static-standard` builds the same binary without TLS MITM, regex filters and transparent UDP. The Web UI has to be compiled in with the `web` feature: a plain `cargo build --release` leaves it out, and nothing is left for nginx to forward to.
+`make static-full` builds the dashboard and writes `dist/harpoon-full-static` with TLS MITM, regex filters and transparent UDP. The full release binary also includes HTTP/2 support. Use `make static-standard` for the dashboard alone. A plain `cargo build --release` omits the dashboard and HTTP API.
 
 ## Troubleshooting
 
