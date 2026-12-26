@@ -32,6 +32,20 @@ pub enum Commands {
         pid_file: PathBuf,
     },
 
+    /// Lease public TCP and UDP ports to reverse clients
+    #[cfg(feature = "reverse")]
+    ReverseServer {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+
+    /// Publish local services through a reverse server
+    #[cfg(feature = "reverse")]
+    ReverseClient {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+
     /// Stop the running daemon
     Stop,
 
