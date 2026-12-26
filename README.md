@@ -152,6 +152,7 @@ kill "$upstream"
 
 | Task | Setting or guide |
 | --- | --- |
+| Publish TCP and UDP services behind NAT | Set up [reverse forwarding](docs/reverse.md) over HTTPS. |
 | Relay UDP datagrams | Set `protocol = "udp"` and tune `idle_timeout_secs` for inactive sessions. |
 | Mirror client traffic | Set `duplicate` to a second endpoint in the rule. |
 | Match text or binary data | Use [filters](docs/config.md#filters) with `substr`, `bsubstr` or `regex`. |
@@ -211,6 +212,7 @@ native TLS dependencies.
 | `web` | Embedded dashboard and HTTP API |
 | `tls` | TLS termination and re-encryption |
 | `http2` | HTTP/2 stream processing |
+| `reverse` | Reverse TCP and UDP forwarding over HTTP/2 with TLS |
 | `regex-filter` | Regular expression filters |
 | `transparent-udp` | UDP source address preservation with `CAP_NET_ADMIN` and matching routes |
 

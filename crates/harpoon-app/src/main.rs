@@ -4,6 +4,8 @@ mod control;
 mod convert;
 mod daemon;
 mod nft;
+#[cfg(feature = "reverse")]
+mod reverse;
 mod run;
 mod ui;
 
@@ -33,6 +35,17 @@ async fn main() -> anyhow::Result<()> {
                 daemonize,
             })
             .await?;
+        }
+
+        #[cfg(feature = "reverse")]
+        Commands::ReverseServer { config } => {
+            init_tracing();
+            reverse::server::run(&config).await?;
+        }
+        #[cfg(feature = "reverse")]
+        Commands::ReverseClient { config } => {
+            init_tracing();
+            reverse::client::run(&config).await?;
         }
 
         Commands::Stop => {
