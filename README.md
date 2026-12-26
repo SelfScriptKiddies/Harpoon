@@ -3,7 +3,7 @@
 Harpoon is a TCP and UDP proxy for Linux. Forward traffic to a service,
 filter payloads and check per-rule counters in the CLI or web dashboard.
 
-[Quick start](#quick-start) | [Configuration](#configuration) | [Build](#build-from-source) | [systemd](docs/install.md)
+[Quick start](#quick-start) | [Reverse forwarding](#reverse-forwarding) | [Configuration](#configuration) | [Build](#build-from-source) | [systemd](docs/install.md)
 
 In this demo, Harpoon forwards `GET /health` from port 18770 to 18771.
 The client gets `ok`. The dashboard shows one filter hit and zero drops.
@@ -18,14 +18,14 @@ be free on loopback. You can run the demo without root or firewall changes.
 
 ### Download and verify
 
-The [v1.1.0 release](https://github.com/SelfScriptKiddies/Harpoon/releases/tag/v1.1.0)
-includes a static binary with the dashboard built in. The commands below
-check it against the release's SHA-256 manifest before making it executable.
+The [v1.2.0 release](https://github.com/SelfScriptKiddies/Harpoon/releases/tag/v1.2.0)
+includes a static binary with the dashboard and reverse forwarding.
+Check the binary against the release's SHA-256 manifest before running it.
 
 ```bash
 host=https://github.com
 repo=$host/SelfScriptKiddies/Harpoon
-tag=$repo/releases/download/v1.1.0
+tag=$repo/releases/download/v1.2.0
 curl -fsSLO "$tag/harpoon-full-static" &&
   curl -fsSLO "$tag/SHA256SUMS" &&
   sha256sum -c --ignore-missing SHA256SUMS &&
@@ -148,6 +148,29 @@ curl --noproxy '*' -fsS \
 kill "$upstream"
 ```
 
+## Reverse forwarding
+
+Use a public Linux server to reach a service behind NAT. The client
+initiates one HTTPS connection. It can publish multiple TCP and UDP
+ports without an inbound firewall rule on the client.
+
+1. [Install the full binary](docs/reverse.md#get-the-binary) on both hosts as `./harpoon`, or build
+   with `cargo build --release --features reverse`. Check that
+   `./harpoon reverse-client --help` prints usage information.
+2. On the public host, follow [Server setup](docs/reverse.md#server) to
+   prepare a TLS certificate, a shared token and a port pool. Run
+   `./harpoon reverse-server -c server.toml`.
+3. On the host behind NAT, copy the token securely and use the
+   [client rules](docs/reverse.md#client) to map TCP 20080 to
+   `127.0.0.1:8080` and UDP 20081 to `127.0.0.1:9000`. Set `allow`
+   to the visitor's IP or CIDR. Omitting it allows all sources.
+   Run `./harpoon reverse-client -c client.toml`.
+4. Wait for `reverse ports leased`, then [test TCP and UDP](docs/reverse.md#check-both-services)
+   from an allowed host. Stop the client with Ctrl+C to release the ports.
+
+To try both roles on one machine without exposing a service, use the
+[loopback walkthrough](docs/reverse.md#try-it-on-loopback).
+
 ## Features
 
 | Task | Setting or guide |
@@ -234,6 +257,7 @@ runs the forwarding engine and can be embedded in a Rust application.
 ## Documentation
 
 - [Configuration reference](docs/config.md) and [example TOML](docs/example-config.toml)
+- [Reverse forwarding, TLS setup and troubleshooting](docs/reverse.md)
 - [Installation with systemd and nginx](docs/install.md)
 - [Engine and control plane](docs/architecture.md)
 - [Report an issue](https://github.com/SelfScriptKiddies/Harpoon/issues)
